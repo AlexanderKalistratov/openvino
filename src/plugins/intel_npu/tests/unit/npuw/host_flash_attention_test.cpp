@@ -2028,7 +2028,11 @@ protected:
                                      [row_tensor]() {
                                          return row_tensor;
                                      },
-                                     [history_state]() {
+                                     [history_state, fills = m_host_mask_fills]() {
+                                         // HostMaskTensor reads the history once per copy_to (one mask tile fill)
+                                         if (fills) {
+                                             ++*fills;
+                                         }
                                          return std::max<int64_t>(history_state->get_state()->data<int64_t>()[0], 0);
                                      }),
                                  {}});
@@ -2075,6 +2079,7 @@ protected:
     std::filesystem::path m_plan;
     ov::npuw::compiled::HostFlashAttention* m_hfa = nullptr;
     bool m_int8_kv = false;
+    std::shared_ptr<std::atomic<size_t>> m_host_mask_fills;
 };
 
 class HFAHostMaskLLMCompiledModel final : public ov::npuw::LLMCompiledModel {
@@ -2514,6 +2519,39 @@ TEST_F(HostFlashAttentionRuntimeTest, HostMaskPartialHistoryUsesUsualTileModelsF
         EXPECT_GT(count(host->_compiled_final_tile_model), 0u);
         EXPECT_EQ(count(host->_compiled_tile_model), (fused ? 1 : 2) * count(host->_compiled_final_tile_model));
         EXPECT_EQ(count(host->_compiled_masked_tile_model), fused ? count(host->_compiled_final_tile_model) : 0);
+    }
+}
+
+TEST_F(HostFlashAttentionRuntimeTest, HostMaskFusedBoundaryTileMaskIsFilledOncePerInference) {
+    auto off = compile(true, false, true);
+    auto on = compile(true, false, true, true);
+    // All three calls share one function body, so they share one HFA mask cache
+    ASSERT_EQ(on->m_compiled_submodels.size(), 3u);
+    for (const auto& desc : on->m_compiled_submodels) {
+        ASSERT_TRUE(desc.replaced_by.has_value());
+        ASSERT_EQ(*desc.replaced_by, 0u);
+    }
+    auto* host = select_hfa(on);
+    ASSERT_NE(host, nullptr);
+    ASSERT_TRUE(host->_compiled_masked_tile_model);
+    ASSERT_EQ(host->_past_tile_size, static_cast<int64_t>(QUERY_SIZE));
+    m_host_mask_fills = std::make_shared<std::atomic<size_t>>(0);
+    auto on_request = on->create_infer_request();
+    auto off_request = off->create_infer_request();
+    // History not a multiple of the past tile: one boundary tile and one final tile per inference, for every
+    // layer of the shared function body. An aligned history has no boundary tile.
+    for (const auto& step : std::vector<std::pair<int64_t, size_t>>{{QUERY_SIZE + 3, 2u},
+                                                                    {2 * QUERY_SIZE + 5, 2u},
+                                                                    {2 * QUERY_SIZE, 1u}}) {
+        SCOPED_TRACE(step.first);
+        const size_t final_runs = count(host->_compiled_final_tile_model);
+        const size_t masked_runs = count(host->_compiled_masked_tile_model);
+        m_host_mask_fills->store(0);
+        compare_host_requests(on, on_request, off, off_request, step.first);
+        const size_t layers = count(host->_compiled_final_tile_model) - final_runs;
+        ASSERT_EQ(layers, 3u);
+        EXPECT_EQ(count(host->_compiled_masked_tile_model) - masked_runs, step.second == 2u ? layers : 0u);
+        EXPECT_EQ(m_host_mask_fills->load(), step.second);
     }
 }
 

@@ -1312,12 +1312,14 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                                                tile_length)) {
                                     request->set_tensor(model->inputs()[tile_in.mask], attention_mask_tensor);
                                 } else if (state.hfa_runtime_ctx.has_value()) {
-                                    const bool use_mask_cache = is_final_tile || uses_mask;
-                                    auto cached_tile = use_mask_cache ? state.hfa_runtime_ctx->find_cached_mask_tile(
-                                                                            attention_mask_tensor,
-                                                                            mask_offset,
-                                                                            tile_length)
-                                                                      : ov::SoPtr<ov::ITensor>{};
+                                    // All mask tiles go into the cache: the final tile, the regular tiles with a
+                                    // mask input and the boundary (masked) tile of the fused mode. Each tile has its
+                                    // own key (mask tensor, offset, length) in one inference, so the layers that
+                                    // share this function body fill each tile only once.
+                                    auto cached_tile =
+                                        state.hfa_runtime_ctx->find_cached_mask_tile(attention_mask_tensor,
+                                                                                     mask_offset,
+                                                                                     tile_length);
                                     if (cached_tile) {
                                         request->set_tensor(model->inputs()[tile_in.mask], cached_tile);
                                     } else {
@@ -1332,12 +1334,10 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                                               mask_offset,
                                                               tile_length,
                                                               "Mask");
-                                        if (use_mask_cache) {
-                                            state.hfa_runtime_ctx->cache_mask_tile(attention_mask_tensor,
-                                                                                   mask_offset,
-                                                                                   tile_length,
-                                                                                   cached_mask_tile);
-                                        }
+                                        state.hfa_runtime_ctx->cache_mask_tile(attention_mask_tensor,
+                                                                               mask_offset,
+                                                                               tile_length,
+                                                                               cached_mask_tile);
                                         request->set_tensor(model->inputs()[tile_in.mask], cached_mask_tile);
                                         if (!is_final_tile && uses_mask) {
                                             next_available_mask_buffer_idx++;
