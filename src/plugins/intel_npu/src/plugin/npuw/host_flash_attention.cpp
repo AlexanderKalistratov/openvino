@@ -1896,6 +1896,7 @@ Selector::Ptr HistorySize::find(std::size_t original_query_length, const ov::ISy
 
 void HFARuntimeContext::reset() {
     m_mask_tile_cache.clear();
+    m_mask_tile_cache_keys.clear();
     m_mask_tile_buffers.clear();
     m_final_mask_tile_buffer = {};
     m_masked_mask_tile_buffer = {};
@@ -1926,17 +1927,20 @@ void HFARuntimeContext::cache_mask_tile(const ov::SoPtr<ov::ITensor>& mask_tenso
                                         int64_t mask_offset,
                                         int64_t tile_length,
                                         const ov::SoPtr<ov::ITensor>& cached_tile) {
-    // The tile buffers are reused: the new data in cached_tile makes the old entries of this buffer stale
-    // (for example, layers that share the function body but have different mask tensors).
-    for (auto it = m_mask_tile_cache.begin(); it != m_mask_tile_cache.end();) {
-        it = it->second._ptr == cached_tile._ptr ? m_mask_tile_cache.erase(it) : std::next(it);
-    }
     HFATileMaskKey cache_key{mask_tensor, mask_offset, tile_length};
+    // The tile buffers are reused: the new data in cached_tile makes the old entry of this buffer stale
+    // (for example, layers that share the function body but have different mask tensors).
+    auto [owner, inserted] = m_mask_tile_cache_keys.try_emplace(cached_tile._ptr.get(), cache_key);
+    if (!inserted) {
+        m_mask_tile_cache.erase(owner->second);
+        owner->second = cache_key;
+    }
     m_mask_tile_cache[cache_key] = cached_tile;
 }
 
 void HFARuntimeContext::clear_mask_cache() {
     m_mask_tile_cache.clear();
+    m_mask_tile_cache_keys.clear();
 }
 
 void HFARuntimeContext::initialize_state_tensors(ov::SoPtr<ov::ITensor>& acc,

@@ -378,6 +378,9 @@ struct HFARuntimeContext {
     /// Cached mask tiles: (tensor, offset, length) -> tile
     std::map<HFATileMaskKey, ov::SoPtr<ov::ITensor>> m_mask_tile_cache;
 
+    /// Reverse index of m_mask_tile_cache: tile buffer -> its (only) cache key
+    std::map<const ov::ITensor*, HFATileMaskKey> m_mask_tile_cache_keys;
+
     /// Pre-allocated buffers for mask extraction on cache miss (REGULAR tiles)
     std::vector<ov::SoPtr<ov::ITensor>> m_mask_tile_buffers;
 
@@ -502,7 +505,7 @@ struct HFARuntimeContext {
     // ============================================================================
 
     /// Cache a mask tile (overwrites if key exists). The caller has just written cached_tile, so the old
-    /// entries that point to the same buffer are removed.
+    /// entry that points to the same buffer is removed.
     void cache_mask_tile(const ov::SoPtr<ov::ITensor>& mask_tensor,
                          int64_t mask_offset,
                          int64_t tile_length,
