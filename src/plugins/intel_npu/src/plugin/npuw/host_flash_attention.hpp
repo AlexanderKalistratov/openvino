@@ -501,7 +501,8 @@ struct HFARuntimeContext {
     // Mask Cache Modifications
     // ============================================================================
 
-    /// Cache a mask tile (overwrites if key exists)
+    /// Cache a mask tile (overwrites if key exists). The caller has just written cached_tile, so the old
+    /// entries that point to the same buffer are removed.
     void cache_mask_tile(const ov::SoPtr<ov::ITensor>& mask_tensor,
                          int64_t mask_offset,
                          int64_t tile_length,
