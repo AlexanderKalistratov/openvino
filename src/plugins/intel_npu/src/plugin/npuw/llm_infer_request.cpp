@@ -1680,8 +1680,9 @@ void ov::npuw::LLMInferRequest::sync_longrope_mode(const std::shared_ptr<ov::IAs
 
     if (num_cached_tokens > 0u && m_npuw_llm_compiled_model->m_rope.has_long) {
         // The KV layouts this rewrite cannot turn are rejected when the model is
-        // compiled (see LLMCompiledModel), so a crossing that gets this far has to
-        // succeed for every live key: the strategy throws rather than leave the cache
+        // compiled (see LLMCompiledModel), except when the limit is at or past the KV
+        // capacity and only offset positions can cross it. In all cases the strategy
+        // checks every live key first and throws rather than leave the cache
         // half-turned, and m_longrope_long_mode below is only reached once it did not.
         m_llm_profile["longrope:rerotate_kv"].record([&]() {
             m_kvcache_strategy->rerotate_longrope_keys(request, in_ports, num_cached_tokens, is_long);

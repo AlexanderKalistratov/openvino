@@ -55,6 +55,10 @@ struct LLMLongRopeModeTestAccess {
         return req.m_kvcache_request->get_tensor(req.m_kvcache_in_ports.at(name));
     }
 
+    static ov::SoPtr<ov::ITensor> prefill_input(Request& req, const std::string& name) {
+        return req.m_prefill_request->get_tensor(req.m_prefill_in_ports.at(name));
+    }
+
     static uint32_t stored_tokens(Request& req) {
         return req.m_npuw_llm_compiled_model->m_kvcache_desc.num_stored_tokens;
     }
@@ -117,8 +121,8 @@ using ov::test::npuw::LLMLongRopeModeTestAccess;
 using ov::test::npuw::NullPlugin;
 class FakeSubCompiledModel;
 
-// A position no prompt in this file reaches, so the model never leaves the short
-// mode and its KV cache is never re-rotated.
+// No zero-based conversation in this file reaches this position, so such a model never
+// leaves the short mode and its KV cache is never re-rotated.
 constexpr int64_t kUnreachableLimit = 4096;
 // Crossed by generated token 16 of a 16-token prompt.
 constexpr int64_t kCrossingLimit = 16;
@@ -445,17 +449,39 @@ TEST(LLMLongRopeMode, GenerateRowsUseLongFactorsAfterCrossing) {
     }
 }
 
-// The KV capacity (96 tokens) does not bound the positions: a prompt that starts past the
-// limit must get the long factors in prefill and in the next generate step.
+// The KV capacity (below the limit here) does not bound the positions: a prompt that starts
+// past the limit must get the long factors in prefill and in the next generate step.
 TEST(LLMLongRopeMode, HighOffsetPositionsUseLongFactorsWithSmallCache) {
     constexpr int64_t kFirst = 131072;
     LongRopePipeline pipeline(kUnreachableLimit);
     pipeline.prefill(2, kFirst);
     EXPECT_TRUE(LLMLongRopeModeTestAccess::long_mode(pipeline.request()));
-    pipeline.generate_step(2, kFirst + 2);
-    ASSERT_TRUE(LLMLongRopeModeTestAccess::long_mode(pipeline.request()));
     const auto& desc = LLMLongRopeModeTestAccess::tables(pipeline.request());
     ASSERT_NE(desc.inv_freq_long, desc.inv_freq);
+    {
+        // The prompt is right-aligned in the prefill chunk: its rows are the last two.
+        const auto cos = LLMLongRopeModeTestAccess::prefill_input(pipeline.request(), desc.cos_input);
+        const auto sin = LLMLongRopeModeTestAccess::prefill_input(pipeline.request(), desc.sin_input);
+        const auto& shape = cos->get_shape();
+        ASSERT_EQ(shape.size(), 3u);
+        ASSERT_GE(shape[1], 2u);
+        const size_t width = desc.row_width();
+        for (size_t r = 0; r < 2; ++r) {
+            const size_t row = shape[1] - 2 + r;
+            for (size_t k = 0; k < width; ++k) {
+                const float x =
+                    desc.inv_freq_long[k % desc.inv_freq.size()] * static_cast<float>(kFirst + static_cast<int64_t>(r));
+                EXPECT_NEAR(static_cast<float>(cos->data<ov::float16>()[row * width + k]),
+                            static_cast<float>(ov::float16(std::cos(x))),
+                            1e-3f);
+                EXPECT_NEAR(static_cast<float>(sin->data<ov::float16>()[row * width + k]),
+                            static_cast<float>(ov::float16(std::sin(x))),
+                            1e-3f);
+            }
+        }
+    }
+    pipeline.generate_step(2, kFirst + 2);
+    ASSERT_TRUE(LLMLongRopeModeTestAccess::long_mode(pipeline.request()));
     const auto cos = LLMLongRopeModeTestAccess::generate_past(pipeline.request(), desc.cos_input);
     const auto sin = LLMLongRopeModeTestAccess::generate_past(pipeline.request(), desc.sin_input);
     ASSERT_EQ(cos->get_shape(), (ov::Shape{1, 1, desc.row_width()}));
