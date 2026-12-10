@@ -10,13 +10,17 @@
 
 ov::npuw::EncoderEmbeddingInferRequest::EncoderEmbeddingInferRequest(
     const std::shared_ptr<LLMCompiledModel>& compiled_model)
-    : ov::npuw::LLMInferBaseRequest(compiled_model) {
+    : ov::npuw::LLMInferBaseRequest(compiled_model),
+      m_rope_rows(compiled_model->m_rope) {
     init_ports();
 
     m_prefill_request = m_npuw_llm_compiled_model->m_prefill_compiled->create_infer_request();
     for (const auto& input_port : m_prefill_request->get_compiled_model()->inputs()) {
-        m_prefill_in_ports.emplace(input_port.get_any_name(), input_port);
+        for (const auto& name : input_port.get_names()) {
+            m_prefill_in_ports.emplace(name, input_port);
+        }
     }
+    m_rope_rows.validate_ports(m_prefill_in_ports);
 
     m_prefill_out_tensor = m_prefill_request->get_tensor(m_prefill_request->get_outputs()[0]);
 
@@ -99,6 +103,14 @@ void ov::npuw::EncoderEmbeddingInferRequest::infer() {
         }
     }
 
+    bool is_long = false;
+    const auto& rope = m_npuw_llm_compiled_model->m_rope;
+    if (rope.has_long) {
+        const auto positions =
+            m_prefill_request->get_tensor(m_prefill_in_ports.at(rope.long_block().position_ids_input));
+        is_long = m_rope_rows.long_mode(positions, m_npuw_llm_compiled_model->m_longrope_context_limit);
+    }
+    m_rope_rows.fill_prefill(m_prefill_request, m_prefill_in_ports, is_long);
     m_prefill_request->infer();
 
     // The caller reads the compiled model's output tensor directly, so only the padding needs

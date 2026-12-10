@@ -164,7 +164,7 @@ void LLMContinuousKVCacheStrategy::rerotate_longrope_keys(const std::shared_ptr<
     ov::npuw::longrope::rerotate_cached_keys(request,
                                              in_ports,
                                              m_req.m_kvcache_past_names,
-                                             compiled->m_longrope_tables,
+                                             compiled->m_rope.long_block(),
                                              compiled->m_kvcache_desc.dim,
                                              num_cached_tokens,
                                              m_req.m_first_position_id,

@@ -131,8 +131,7 @@ protected:
                         ov::SoPtr<ov::ITensor> position_ids,
                         ov::SoPtr<ov::ITensor> per_layer_inputs);
 
-    // Picks the LongRoPE mode for this call from position_ids, points the stage's
-    // npuw_lr_cos/npuw_lr_sin inputs at that mode's coefficients, and - when the choice
+    // Picks the LongRoPE mode for this call from position_ids and - when the choice
     // flipped mid-conversation - turns the num_cached_tokens keys already in `request` by
     // the angle difference between the modes instead of dropping them; see
     // llm_longrope_kv.hpp. A no-op for models without those inputs.
@@ -229,6 +228,7 @@ protected:
     // Whether the currently cached keys were rotated with the long-factor LongRoPE
     // coefficients. Meaningless for models without LongRoPE, where it stays false.
     bool m_longrope_long_mode = false;
+    rope::Feeder m_rope_rows;
 
     bool m_position_ids_present = true;
     int64_t m_first_position_id = 0;

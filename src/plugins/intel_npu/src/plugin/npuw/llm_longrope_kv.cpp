@@ -4,6 +4,9 @@
 
 #include "llm_longrope_kv.hpp"
 
+#include <array>
+#include <limits>
+
 #include "logging.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/core/type/float16.hpp"
@@ -49,56 +52,54 @@ void rerotate_planes(T* data,
 
 }  // anonymous namespace
 
-ov::npuw::longrope::ModeDelta ov::npuw::longrope::make_mode_delta(
-    ov::npuw::patterns::pre_compute::LongRopeCosSin& tables,
-    int64_t first_position_id,
-    uint32_t num_tokens,
-    bool to_long) {
+ov::npuw::longrope::ModeDelta ov::npuw::longrope::make_mode_delta(const rope::BlockDesc& lr,
+                                                                  int64_t first_position_id,
+                                                                  uint32_t num_tokens,
+                                                                  bool to_long) {
     ModeDelta delta;
-    if (num_tokens == 0u || !tables.has_long) {
+    if (num_tokens == 0u || lr.inv_freq_long.empty()) {
         // Without a distinct long-factor set both modes share the same coefficients,
         // so a flip changes nothing about the cached keys.
         return delta;
     }
-    OPENVINO_ASSERT(tables.is_valid(), "NPUW: LongRoPE mode flipped but the cos/sin tables are missing.");
-
-    const size_t rotary_ndims = tables.rotary_ndims;
-    OPENVINO_ASSERT(rotary_ndims % 2u == 0u, "NPUW: LongRoPE rotary dimension must be even.");
-    OPENVINO_ASSERT(first_position_id >= 0 && static_cast<size_t>(first_position_id) + num_tokens <= tables.max_len,
-                    "NPUW: cached LongRoPE positions [",
-                    first_position_id,
-                    ", ",
-                    first_position_id + num_tokens,
-                    ") fall outside the coefficient tables (",
-                    tables.max_len,
-                    " rows).");
+    const size_t rotary_ndims = lr.row_width();
+    OPENVINO_ASSERT(lr.duplicate, "NPUW: LongRoPE requires duplicated frequencies.");
+    OPENVINO_ASSERT(first_position_id <= std::numeric_limits<int64_t>::max() - (num_tokens - 1),
+                    "NPUW: cached LongRoPE position overflow.");
 
     delta.half = rotary_ndims / 2u;
+    constexpr size_t tile_rows = 64;
+    OPENVINO_ASSERT(delta.half <= std::numeric_limits<size_t>::max() / num_tokens &&
+                        rotary_ndims <= std::numeric_limits<size_t>::max() / (4 * tile_rows),
+                    "NPUW: LongRoPE delta size overflow.");
     delta.cos.resize(static_cast<size_t>(num_tokens) * delta.half);
     delta.sin.resize(static_cast<size_t>(num_tokens) * delta.half);
 
-    // Row p of either mode holds the coefficients of absolute position p.
-    auto cos_old = tables.cos_rows(tables.max_len, !to_long);
-    auto sin_old = tables.sin_rows(tables.max_len, !to_long);
-    auto cos_new = tables.cos_rows(tables.max_len, to_long);
-    auto sin_new = tables.sin_rows(tables.max_len, to_long);
-
-    const size_t skip = static_cast<size_t>(first_position_id) * rotary_ndims;
-    const auto* co = cos_old.data<ov::float16>() + skip;
-    const auto* so = sin_old.data<ov::float16>() + skip;
-    const auto* cn = cos_new.data<ov::float16>() + skip;
-    const auto* sn = sin_new.data<ov::float16>() + skip;
-
-    // Rows are independent; at the context limit this is ~200K of them.
-    ov::parallel_for(num_tokens, [&](size_t t) {
-        for (size_t j = 0; j < delta.half; ++j) {
-            const float c_old = static_cast<float>(co[t * rotary_ndims + j]);
-            const float s_old = static_cast<float>(so[t * rotary_ndims + j]);
-            const float c_new = static_cast<float>(cn[t * rotary_ndims + j]);
-            const float s_new = static_cast<float>(sn[t * rotary_ndims + j]);
-            const float norm = c_old * c_old + s_old * s_old;
-            delta.cos[t * delta.half + j] = (c_new * c_old + s_new * s_old) / norm;
-            delta.sin[t * delta.half + j] = (s_new * c_old - c_new * s_old) / norm;
+    ov::parallel_for((static_cast<size_t>(num_tokens) + tile_rows - 1) / tile_rows, [&](size_t tile) {
+        const size_t begin = tile * tile_rows;
+        const size_t rows = std::min(tile_rows, static_cast<size_t>(num_tokens) - begin);
+        std::array<int64_t, tile_rows> positions;
+        for (size_t t = 0; t < rows; ++t) {
+            positions[t] = first_position_id + static_cast<int64_t>(begin + t);
+        }
+        thread_local std::vector<ov::float16> scratch;
+        scratch.resize(4 * tile_rows * rotary_ndims);
+        auto* co = scratch.data();
+        auto* so = co + tile_rows * rotary_ndims;
+        auto* cn = so + tile_rows * rotary_ndims;
+        auto* sn = cn + tile_rows * rotary_ndims;
+        lr.compute_rows(positions.data(), rows, !to_long, co, so);
+        lr.compute_rows(positions.data(), rows, to_long, cn, sn);
+        for (size_t t = 0; t < rows; ++t) {
+            for (size_t j = 0; j < delta.half; ++j) {
+                const float c_old = static_cast<float>(co[t * rotary_ndims + j]);
+                const float s_old = static_cast<float>(so[t * rotary_ndims + j]);
+                const float c_new = static_cast<float>(cn[t * rotary_ndims + j]);
+                const float s_new = static_cast<float>(sn[t * rotary_ndims + j]);
+                const float norm = c_old * c_old + s_old * s_old;
+                delta.cos[(begin + t) * delta.half + j] = (c_new * c_old + s_new * s_old) / norm;
+                delta.sin[(begin + t) * delta.half + j] = (s_new * c_old - c_new * s_old) / norm;
+            }
         }
     });
     return delta;
@@ -235,12 +236,12 @@ void ov::npuw::longrope::rerotate_keys(const ov::SoPtr<ov::ITensor>& tensor,
 void ov::npuw::longrope::rerotate_cached_keys(const std::shared_ptr<ov::IAsyncInferRequest>& request,
                                               const PortsMap& in_ports,
                                               const std::vector<std::string>& past_kv_names,
-                                              ov::npuw::patterns::pre_compute::LongRopeCosSin& tables,
+                                              const rope::BlockDesc& lr,
                                               uint32_t seq_dim,
                                               uint32_t num_tokens,
                                               int64_t first_position_id,
                                               bool to_long) {
-    const auto delta = make_mode_delta(tables, first_position_id, num_tokens, to_long);
+    const auto delta = make_mode_delta(lr, first_position_id, num_tokens, to_long);
     if (delta.half == 0u) {
         return;
     }
@@ -271,14 +272,14 @@ void ov::npuw::longrope::rerotate_cached_keys(const std::shared_ptr<ov::IAsyncIn
 }
 
 void ov::npuw::longrope::rerotate_cached_key_blocks(const std::vector<KeyBlock>& blocks,
-                                                    ov::npuw::patterns::pre_compute::LongRopeCosSin& tables,
+                                                    const rope::BlockDesc& lr,
                                                     uint32_t seq_dim,
                                                     uint32_t num_cached_tokens,
                                                     int64_t first_position_id,
                                                     bool to_long) {
     // One delta for the whole conversation; each block reads the rows its own positions
     // land on, so the blocks need not be contiguous or in any particular order.
-    const auto delta = make_mode_delta(tables, first_position_id, num_cached_tokens, to_long);
+    const auto delta = make_mode_delta(lr, first_position_id, num_cached_tokens, to_long);
     if (delta.half == 0u) {
         return;
     }

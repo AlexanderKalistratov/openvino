@@ -10,13 +10,9 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../../llm_rope_rows.hpp"
 #include "openvino/pass/pattern/multi_matcher.hpp"
 #include "openvino/runtime/tensor.hpp"
-
-// Forward declaration - LongRopeCosSin::serialize() below only needs the type name.
-namespace ov ::npuw ::orc {
-class Stream;
-}  // namespace ov::npuw::orc
 
 namespace ov ::npuw ::patterns ::pre_compute {
 
@@ -135,81 +131,13 @@ public:
 // limit constant it captures. Returns std::nullopt if neither pattern matches.
 std::optional<uint64_t> extract_longrope_context_limit(const std::shared_ptr<ov::Model>& model);
 
-// Names of the two model inputs the LongRoPE RoPE-cache
-// rewrite creates for the cos/sin coefficient tables - see RopeCacheMatcher.
-constexpr const char* longrope_cos_input = "npuw_lr_cos";
-constexpr const char* longrope_sin_input = "npuw_lr_sin";
-
-// Host-side LongRoPE cos/sin coefficient tables, in the exact layout of the
-// npuw_lr_cos/npuw_lr_sin model inputs (f16, row i == absolute position i), so a model
-// input can be pointed straight at them with set_tensor - no per-inference copy.
-//
-// The graph itself holds no cos/sin values for such a model: these host-owned buffers
-// are the only place they exist, and the short/long-factor choice the model used to
-// make with an in-graph Select is made by the host when it picks which rows to bind.
-// Nothing here aliases compiled-blob memory - a driver is free to repack the constants
-// it is given, so host data must never be assumed to still match them.
-//
-// Both modes live in ONE tensor per trig function, [1, modes * max_len,
-// rotary_ndims]: the short-factor rows first, the long-factor rows after. Because row i
-// means position i regardless of the variant, a leading slice of either half serves
-// prefill and every generate variant, whatever their individual LUT lengths - so
-// LLMCompiledModel keeps a single instance sized to the longest LUT in the model.
-//
-// The long half is omitted altogether (has_long == false) when the long mode cannot
-// be reached - the context limit is at or beyond the longest LUT - or when the two
-// factor sets are numerically identical, which is the case for models that declare
-// LongRoPE but never actually switch (e.g. MiniCPM). Both modes then bind the same
-// rows.
-//
-// Only max_len/rotary_ndims/has_long and the two inverse-frequency arrays go to the
-// blob; rebuild_tables() regenerates the tensors on import.
-struct LongRopeCosSin {
-    size_t max_len = 0;       // rows per mode; == the longest sin/cos LUT in the model
-    size_t rotary_ndims = 0;  // row width; 0 means "no LongRoPE in this model"
-    bool has_long = false;
-
-    std::vector<float> inv_freq_short;  // rotary_ndims/2 entries
-    std::vector<float> inv_freq_long;   // rotary_ndims/2 entries
-
-    // f16, [1, (has_long ? 2 : 1) * max_len, rotary_ndims]. Empty until rebuild_tables().
-    ov::Tensor cos;
-    ov::Tensor sin;
-
-    bool is_valid() const {
-        return max_len > 0 && rotary_ndims > 0 && static_cast<bool>(cos) && static_cast<bool>(sin);
-    }
-
-    // (Re)builds the two tensors from max_len/rotary_ndims/has_long and the inverse-
-    // frequency arrays. Used both at compile time and on blob import.
-    void rebuild_tables();
-
-    // True iff rotary_ndims == 2 * factor_size, without letting an oversized factor_size
-    // wrap size_t during the multiplication - a forged blob could otherwise spoof a match
-    // for a factor vector no real allocation could ever hold. Exposed (rather than kept
-    // file-local in the .cpp) so this arithmetic can be unit-tested with plain integers,
-    // since a std::vector this large cannot actually be constructed.
-    static bool rotary_ndims_matches_factor_size(size_t rotary_ndims, size_t factor_size);
-
-    // Dense, non-owning views over the first lut_len rows of the requested mode.
-    // The backing tensors must outlive them. Non-const because NPUW's input binding
-    // path reaches for a writable data pointer.
-    ov::Tensor cos_rows(size_t lut_len, bool is_long);
-    ov::Tensor sin_rows(size_t lut_len, bool is_long);
-
-    void serialize(ov::npuw::orc::Stream& stream);
-};
+constexpr const char* rope_input_prefix = "npuw_rope_";
+constexpr const char* rope_cos_prefix = "npuw_rope_cos_";
+constexpr const char* rope_sin_prefix = "npuw_rope_sin_";
 
 class RopeCacheMatcher {
 public:
-    // On a LongRoPE match (either LongRopePatternPhi_v5 or LongRopePatternPhi) the
-    // cos/sin LUTs are created as model inputs (npuw_lr_cos/npuw_lr_sin) instead of
-    // Constants, and out_tables (if non-null) receives the layout and inverse
-    // frequencies the runtime needs to fill them. The tensors themselves are not built
-    // here - see LongRopeCosSin.
-    RopeCacheMatcher(const uint32_t max_prompt_len,
-                     const std::shared_ptr<ov::Model>& m,
-                     LongRopeCosSin* out_tables = nullptr);
+    RopeCacheMatcher(const std::shared_ptr<ov::Model>& m, std::vector<rope::BlockDesc>& blocks);
 };
 
 // TODO: not used - only in tests
@@ -223,21 +151,18 @@ public:
 };
 
 class RopeCache : public ov::pass::ModelPass {
-    const uint32_t m_max_prompt_len = 0;
-    LongRopeCosSin m_host_tables;
+    std::vector<rope::BlockDesc> m_blocks;
 
 public:
     OPENVINO_MODEL_PASS_RTTI("npuw::patterns::precompute::Rope");
     /*
-     * Rope cache is NPUW  pass that removes sin/cos subgraph and replaces it with corresponding LUT/gather operations
+     * Replaces position_ids -> Sin/Cos with host-fed f16 Parameters -> Convert.
+     * Host f32 position arithmetic avoids fp16 position rounding above 2048.
      */
-    explicit RopeCache(const uint32_t max_prompt_len) : m_max_prompt_len(max_prompt_len) {}
     bool run_on_model(const std::shared_ptr<ov::Model>& m) override;
 
-    // Layout and inverse frequencies of this model's LongRoPE LUT inputs; rotary_ndims
-    // is 0 unless one of the LongRoPE patterns matched.
-    const LongRopeCosSin& host_tables() const {
-        return m_host_tables;
+    const std::vector<rope::BlockDesc>& blocks() const {
+        return m_blocks;
     }
 };
 // NOLINTNEXTLINE(readability/namespace)
