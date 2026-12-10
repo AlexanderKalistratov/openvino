@@ -874,7 +874,10 @@ TEST(PreComputeTest, HostRopeSerializationRoundTrip) {
         ov::npuw::rope::HostRope src;
         src.blocks.push_back(
             {"npuw_rope_cos_0", "npuw_rope_sin_0", "position_ids", {0.5f, 0.25f}, {0.1f, 0.05f}, true});
-        src.resolve_long(4, has_long ? 12 : 4);
+        if (!has_long) {
+            src.blocks[0].inv_freq_long = src.blocks[0].inv_freq;
+        }
+        src.resolve_long();
 
         std::stringstream ss;
         auto writer = Stream::writer(ss);

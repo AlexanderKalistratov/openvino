@@ -2126,6 +2126,9 @@ float rope_reduce_large(float x, int& quadrant) {
     return static_cast<float>(fraction * 1.57079632679489661923);
 }
 
+// Above this |x| the f32 Cody-Waite reduction loses accuracy; use rope_reduce_large().
+constexpr float rope_fast_reduce_limit = 1048576.0f;
+
 void rope_scalar(float x, uint16_t& cos, uint16_t& sin) {
     if (!std::isfinite(x)) {
         cos = sin = ov::float16(std::numeric_limits<float>::quiet_NaN()).to_bits();
@@ -2135,7 +2138,7 @@ void rope_scalar(float x, uint16_t& cos, uint16_t& sin) {
     const double q = std::nearbyint(static_cast<double>(x) * 0.63661977236758134308);
     int quadrant;
     float r;
-    if (std::abs(x) <= 1048576.0f) {
+    if (std::abs(x) <= rope_fast_reduce_limit) {
         r = static_cast<float>(static_cast<double>(x) - q * half_pi);
         quadrant = static_cast<int>(q) & 3;
     } else {
@@ -2166,7 +2169,7 @@ void ov::npuw::util::XARCH::rope_cos_sin_f16_rows(const int64_t* positions,
         for (; k + 8 <= n_freq; k += 8) {
             const __m256 x = _mm256_mul_ps(_mm256_loadu_ps(inv_freq + k), _mm256_set1_ps(pos));
             const __m256 abs_x = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), x);
-            if (_mm256_movemask_ps(_mm256_cmp_ps(abs_x, _mm256_set1_ps(1048576.0f), _CMP_NLE_UQ))) {
+            if (_mm256_movemask_ps(_mm256_cmp_ps(abs_x, _mm256_set1_ps(rope_fast_reduce_limit), _CMP_NLE_UQ))) {
                 alignas(32) float values[8];
                 _mm256_store_ps(values, x);
                 for (size_t lane = 0; lane < 8; ++lane) {

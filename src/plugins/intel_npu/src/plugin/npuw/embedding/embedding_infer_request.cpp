@@ -33,6 +33,7 @@ ov::npuw::EmbeddingInferRequest::EmbeddingInferRequest(const std::shared_ptr<LLM
             m_prefill_past_kv_ports.push_back(input_port);
         }
     }
+    m_rope_rows.validate_ports(m_prefill_in_ports);
     for (const auto& output_port : m_prefill_request->get_compiled_model()->outputs()) {
         m_prefill_out_ports.emplace(output_port.get_any_name(), output_port);
     }

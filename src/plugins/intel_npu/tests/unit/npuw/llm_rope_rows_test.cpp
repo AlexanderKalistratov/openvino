@@ -214,16 +214,16 @@ TEST(RopeRows, HostMetadataMustAgreeAcrossVariants) {
     EXPECT_THROW(host.absorb({desc, desc}), ov::Exception);
 }
 
-TEST(RopeRows, UnreachableAndIdenticalLongFactorsAreDropped) {
+TEST(RopeRows, OnlyIdenticalLongFactorsAreDropped) {
     auto desc = make_desc();
     desc.inv_freq_long = make_desc(1000000.0f).inv_freq;
-    rope::HostRope unreachable{{desc}, false};
-    unreachable.resolve_long(4096, 4096);
-    EXPECT_FALSE(unreachable.has_long);
-    EXPECT_TRUE(unreachable.blocks[0].inv_freq_long.empty());
+    rope::HostRope distinct{{desc}, false};
+    distinct.resolve_long();
+    EXPECT_TRUE(distinct.has_long);
+    EXPECT_EQ(distinct.blocks[0].inv_freq_long, desc.inv_freq_long);
     desc.inv_freq_long = desc.inv_freq;
     rope::HostRope identical{{desc}, false};
-    identical.resolve_long(16, 4096);
+    identical.resolve_long();
     EXPECT_FALSE(identical.has_long);
     EXPECT_TRUE(identical.blocks[0].inv_freq_long.empty());
 }
@@ -233,7 +233,8 @@ TEST(RopeRows, MissingDescriptorsOrInputsFailLoudly) {
     rope::HostRope empty, host{{desc}, false};
     rope::Feeder empty_feeder(empty), feeder(host);
     FakeRequest request(desc, 1);
-    EXPECT_THROW(empty_feeder.fill_prefill(request.getter(), request.ports, false), ov::Exception);
+    EXPECT_THROW(empty_feeder.validate_ports(request.ports), ov::Exception);
+    EXPECT_NO_THROW(feeder.validate_ports(request.ports));
     request.ports.erase(desc.position_ids_input);
     EXPECT_THROW(feeder.fill_generate(request.getter(), request.ports, false), ov::Exception);
     request.ports.erase(desc.sin_input);

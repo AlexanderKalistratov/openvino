@@ -69,11 +69,12 @@ void HostRope::absorb(const std::vector<BlockDesc>& other) {
     }
 }
 
-void HostRope::resolve_long(uint64_t context_limit, size_t max_position) {
+void HostRope::resolve_long() {
     has_long = false;
     for (auto& block : blocks) {
-        const bool distinct = !block.inv_freq_long.empty() && block.inv_freq_long != block.inv_freq;
-        if (context_limit < max_position && distinct) {
+        // Keep distinct long factors also when the KV capacity is below the limit:
+        // position_ids can start at any offset, so only the positions select the mode.
+        if (!block.inv_freq_long.empty() && block.inv_freq_long != block.inv_freq) {
             has_long = true;
         } else {
             block.inv_freq_long.clear();
@@ -132,21 +133,24 @@ bool Feeder::long_mode(const ov::SoPtr<ov::ITensor>& positions, uint64_t context
 }
 
 void Feeder::validate_ports(const PortsMap& ports) const {
+    // A port can have alias names; it is valid when one of its names has a descriptor.
+    auto has_descriptor = [&](const std::string& tensor_name) {
+        return std::any_of(m_host.blocks.begin(), m_host.blocks.end(), [&](const auto& block) {
+            return tensor_name == block.cos_input || tensor_name == block.sin_input;
+        });
+    };
     for (const auto& [name, port] : ports) {
-        for (const auto& tensor_name : port.get_names()) {
-            if (tensor_name.find(patterns::pre_compute::rope_input_prefix) != 0) {
-                continue;
-            }
-            const auto it = std::find_if(m_host.blocks.begin(), m_host.blocks.end(), [&](const auto& block) {
-                return tensor_name == block.cos_input || tensor_name == block.sin_input;
-            });
-            OPENVINO_ASSERT(it != m_host.blocks.end(), "RoPE input has no host descriptor: ", tensor_name);
+        if (name.find(patterns::pre_compute::rope_input_prefix) != 0) {
+            continue;
         }
+        const auto& names = port.get_names();
+        OPENVINO_ASSERT(std::any_of(names.begin(), names.end(), has_descriptor),
+                        "RoPE input has no host descriptor: ",
+                        name);
     }
 }
 
 void Feeder::fill(const TensorGetter& get, const PortsMap& ports, bool is_long, bool generate) {
-    validate_ports(ports);
     m_cache.resize(m_host.blocks.size());
     constexpr size_t block_rows = 16;
     for (size_t b = 0; b < m_host.blocks.size(); ++b) {

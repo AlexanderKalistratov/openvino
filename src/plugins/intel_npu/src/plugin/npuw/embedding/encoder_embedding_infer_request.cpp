@@ -20,6 +20,7 @@ ov::npuw::EncoderEmbeddingInferRequest::EncoderEmbeddingInferRequest(
             m_prefill_in_ports.emplace(name, input_port);
         }
     }
+    m_rope_rows.validate_ports(m_prefill_in_ports);
 
     m_prefill_out_tensor = m_prefill_request->get_tensor(m_prefill_request->get_outputs()[0]);
 

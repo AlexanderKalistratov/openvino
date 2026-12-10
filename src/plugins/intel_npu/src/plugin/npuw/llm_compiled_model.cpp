@@ -1427,7 +1427,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
             }
         }
 
-        m_rope.resolve_long(m_longrope_context_limit, m_kvcache_desc.total_size);
+        m_rope.resolve_long();
     }
 
     if (is_moe_model(model)) {
@@ -1554,8 +1554,10 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     // in place (llm_longrope_kv.hpp). That rewrite needs a non-quantized key cache.
     // Where it cannot run there is no correct fallback - the cache would stay in the old
     // rotation frame and every answer past the crossing would be garbage - so refuse the
-    // combination here rather than at the crossing token.
-    if (m_rope.has_long) {
+    // combination here rather than at the crossing token. A limit at or past the KV
+    // capacity can only be crossed with offset position_ids; there the strategy throws at
+    // the crossing instead, so such configurations still compile.
+    if (m_rope.has_long && m_longrope_context_limit < m_kvcache_desc.total_size) {
         OPENVINO_ASSERT(kv_kache_storage_type == ov::element::f16 || kv_kache_storage_type == ov::element::f32,
                         "NPUW: a ",
                         kv_kache_storage_type,

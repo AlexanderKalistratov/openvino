@@ -37,7 +37,8 @@ struct HostRope {
     bool has_long = false;
 
     void absorb(const std::vector<BlockDesc>& other);
-    void resolve_long(uint64_t context_limit, size_t max_position);
+    // Drops long factors that are equal to the short ones.
+    void resolve_long();
     const BlockDesc& long_block() const;
     void serialize(orc::Stream& stream);
 };
@@ -54,6 +55,9 @@ public:
     void fill_prefill(const std::shared_ptr<ov::IAsyncInferRequest>& request, const PortsMap& ports, bool is_long);
     void fill_generate(const std::shared_ptr<ov::IAsyncInferRequest>& request, const PortsMap& ports, bool is_long);
     bool long_mode(const ov::SoPtr<ov::ITensor>& positions, uint64_t context_limit) const;
+    // Throws when a RoPE input of a stage has no host descriptor. The port maps do not change
+    // after the request is created, so call it once per stage there, not for each infer.
+    void validate_ports(const PortsMap& ports) const;
     size_t refill_count() const {
         return m_refills;
     }
@@ -66,7 +70,6 @@ private:
         std::vector<ov::float16> cos, sin;
     };
     void fill(const TensorGetter& get, const PortsMap& ports, bool is_long, bool generate);
-    void validate_ports(const PortsMap& ports) const;
     const HostRope& m_host;
     std::vector<CachedBlock> m_cache;
     size_t m_refills = 0;

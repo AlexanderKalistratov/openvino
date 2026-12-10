@@ -557,6 +557,10 @@ ov::npuw::LLMInferRequest::LLMInferRequest(const std::shared_ptr<ov::npuw::LLMCo
             OPENVINO_ASSERT(res.second, "Duplicate prefill input tensor name across ports: ", name);
         }
     }
+    m_rope_rows.validate_ports(m_prefill_in_ports);
+    for (const auto& variant : m_generate_variant_in_ports) {
+        m_rope_rows.validate_ports(variant.second);
+    }
     for (const auto& output_port : m_prefill_request->get_compiled_model()->outputs()) {
         for (const auto& name : output_port.get_names()) {
             auto res = m_prefill_out_ports.emplace(name, output_port);

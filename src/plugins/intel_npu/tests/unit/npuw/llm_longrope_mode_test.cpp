@@ -378,8 +378,8 @@ TEST(LLMLongRopeMode, ModelsReachTheLongRopePath) {
     LongRopePipeline control(kUnreachableLimit);
 
     EXPECT_TRUE(LLMLongRopeModeTestAccess::has_long(crossing.compiled()));
-    // Its limit sits past the whole context, so it can only ever run short.
-    EXPECT_FALSE(LLMLongRopeModeTestAccess::has_long(control.compiled()));
+    // Its limit sits past the KV capacity, but offset position_ids can still reach it.
+    EXPECT_TRUE(LLMLongRopeModeTestAccess::has_long(control.compiled()));
     EXPECT_FALSE(LLMLongRopeModeTestAccess::tables(crossing.request()).inv_freq.empty());
 }
 
@@ -436,6 +436,31 @@ TEST(LLMLongRopeMode, GenerateRowsUseLongFactorsAfterCrossing) {
     ASSERT_EQ(cos->get_shape(), (ov::Shape{1, 1, desc.row_width()}));
     for (size_t k = 0; k < desc.row_width(); ++k) {
         const float x = desc.inv_freq_long[k % desc.inv_freq.size()] * static_cast<float>(kCrossingLimit);
+        EXPECT_NEAR(static_cast<float>(cos->data<ov::float16>()[k]),
+                    static_cast<float>(ov::float16(std::cos(x))),
+                    1e-3f);
+        EXPECT_NEAR(static_cast<float>(sin->data<ov::float16>()[k]),
+                    static_cast<float>(ov::float16(std::sin(x))),
+                    1e-3f);
+    }
+}
+
+// The KV capacity (96 tokens) does not bound the positions: a prompt that starts past the
+// limit must get the long factors in prefill and in the next generate step.
+TEST(LLMLongRopeMode, HighOffsetPositionsUseLongFactorsWithSmallCache) {
+    constexpr int64_t kFirst = 131072;
+    LongRopePipeline pipeline(kUnreachableLimit);
+    pipeline.prefill(2, kFirst);
+    EXPECT_TRUE(LLMLongRopeModeTestAccess::long_mode(pipeline.request()));
+    pipeline.generate_step(2, kFirst + 2);
+    ASSERT_TRUE(LLMLongRopeModeTestAccess::long_mode(pipeline.request()));
+    const auto& desc = LLMLongRopeModeTestAccess::tables(pipeline.request());
+    ASSERT_NE(desc.inv_freq_long, desc.inv_freq);
+    const auto cos = LLMLongRopeModeTestAccess::generate_past(pipeline.request(), desc.cos_input);
+    const auto sin = LLMLongRopeModeTestAccess::generate_past(pipeline.request(), desc.sin_input);
+    ASSERT_EQ(cos->get_shape(), (ov::Shape{1, 1, desc.row_width()}));
+    for (size_t k = 0; k < desc.row_width(); ++k) {
+        const float x = desc.inv_freq_long[k % desc.inv_freq.size()] * static_cast<float>(kFirst + 2);
         EXPECT_NEAR(static_cast<float>(cos->data<ov::float16>()[k]),
                     static_cast<float>(ov::float16(std::cos(x))),
                     1e-3f);
