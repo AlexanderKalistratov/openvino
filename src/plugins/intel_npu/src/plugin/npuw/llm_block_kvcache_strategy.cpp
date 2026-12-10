@@ -535,7 +535,7 @@ void LLMBlockKVCacheStrategy::rerotate_longrope_keys(const std::shared_ptr<ov::I
 
     const auto& compiled = m_req.m_npuw_llm_compiled_model;
     ov::npuw::longrope::rerotate_cached_key_blocks(blocks,
-                                                   compiled->m_longrope_tables,
+                                                   compiled->m_rope.long_block(),
                                                    compiled->m_kvcache_desc.dim,
                                                    num_cached_tokens,
                                                    m_req.m_first_position_id,
