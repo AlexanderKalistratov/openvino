@@ -20,6 +20,7 @@
 #include "openvino/core/except.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/op/ops.hpp"
+#include "openvino/pass/manager.hpp"
 #include "orc.hpp"
 
 namespace {
@@ -538,6 +539,465 @@ INSTANTIATE_TEST_SUITE_P(RopeCache,
 TEST_F(RopeCachePositionReshapeTest, RopeCacheLeavesNonIdentityPositionReshapeUntouched) {
     model = make_rope_position_reshape_model({2, 2}, {1, 4}, false, inv_freq_values);
 }
+
+enum class MRopeForm { Qwen25VL, Qwen3VL, Qwen35 };
+
+size_t mrope_frequency_count(MRopeForm form) {
+    return form == MRopeForm::Qwen3VL ? 12 : 8;
+}
+
+std::vector<float> make_mrope_inv_freq_values(size_t frequency_count) {
+    std::vector<float> values(frequency_count);
+    for (size_t k = 0; k < frequency_count; ++k) {
+        values[k] = std::pow(10000.0f, -static_cast<float>(k) / frequency_count);
+    }
+    return values;
+}
+
+ov::Output<ov::Node> make_mrope_positions(const std::shared_ptr<ov::op::v0::Parameter>& position_ids, MRopeForm form) {
+    if (form != MRopeForm::Qwen35) {
+        return position_ids;
+    }
+    auto start = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+    auto stop = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {4});
+    auto step = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {0});
+    return std::make_shared<ov::op::v8::Slice>(position_ids, start, stop, step, axis);
+}
+
+ov::Output<ov::Node> make_mrope_freqs(const ov::Output<ov::Node>& positions,
+                                      size_t frequency_count,
+                                      bool convert_inv_freq = false) {
+    auto inv_freq = ov::op::v0::Constant::create(convert_inv_freq ? ov::element::f16 : ov::element::f32,
+                                                 ov::Shape{1, 1, frequency_count, 1},
+                                                 make_mrope_inv_freq_values(frequency_count));
+    ov::Output<ov::Node> frequency_input = inv_freq;
+    if (convert_inv_freq) {
+        frequency_input = std::make_shared<ov::op::v0::Convert>(inv_freq, ov::element::f32);
+    }
+    auto target = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {3, 1, 1, 1});
+    auto broadcast =
+        std::make_shared<ov::op::v3::Broadcast>(frequency_input, target, ov::op::BroadcastType::BIDIRECTIONAL);
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {2});
+    auto unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(positions, axis);
+    auto convert = std::make_shared<ov::op::v0::Convert>(unsqueeze, ov::element::f32);
+    auto matmul = std::make_shared<ov::op::v0::MatMul>(broadcast, convert, false, false);
+    auto order = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 1, 3, 2});
+    return std::make_shared<ov::op::v1::Transpose>(matmul, order);
+}
+
+ov::Output<ov::Node> mrope_component(const ov::Output<ov::Node>& data, int64_t component) {
+    auto index = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {component});
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
+    return std::make_shared<ov::op::v8::Gather>(data, index, axis);
+}
+
+ov::Output<ov::Node> mrope_column_slice(const ov::Output<ov::Node>& data, int64_t first, int64_t stop) {
+    auto start = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {first});
+    auto end = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {stop});
+    auto step = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {3});
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {2});
+    return std::make_shared<ov::op::v8::Slice>(data, start, end, step, axis);
+}
+
+ov::Output<ov::Node> make_mrope_interleaved_selection(const ov::Output<ov::Node>& freqs,
+                                                      size_t section_size,
+                                                      bool broadcast_updates = false) {
+    ov::Output<ov::Node> selected = mrope_component(freqs, 0);
+    auto shape = std::make_shared<ov::op::v3::ShapeOf>(selected, ov::element::i64);
+    auto start = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
+    auto stop = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {ov::shape_size(selected.get_shape())});
+    auto step = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
+    auto range = std::make_shared<ov::op::v4::Range>(start, stop, step, ov::element::i64);
+    auto indices = std::make_shared<ov::op::v1::Reshape>(range, shape, false);
+    auto flat_shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
+    auto index_shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {-1, 1});
+    for (int64_t component = 1; component <= 2; ++component) {
+        auto updates = mrope_column_slice(mrope_component(freqs, component), component, 3 * section_size);
+        auto update_indices = mrope_column_slice(indices, component, 3 * section_size);
+        if (broadcast_updates) {
+            auto update_shape = std::make_shared<ov::op::v3::ShapeOf>(update_indices, ov::element::i64);
+            updates = std::make_shared<ov::op::v3::Broadcast>(updates, update_shape, ov::op::BroadcastType::NUMPY);
+        }
+        auto flat_data = std::make_shared<ov::op::v1::Reshape>(selected, flat_shape, false);
+        auto flat_updates = std::make_shared<ov::op::v1::Reshape>(updates, flat_shape, false);
+        auto flat_indices = std::make_shared<ov::op::v1::Reshape>(update_indices, index_shape, false);
+        auto scatter = std::make_shared<ov::op::v3::ScatterNDUpdate>(flat_data, flat_indices, flat_updates);
+        selected = std::make_shared<ov::op::v1::Reshape>(scatter, shape, false);
+    }
+    return selected;
+}
+
+ov::Output<ov::Node> make_mrope_gather_assign(const ov::Output<ov::Node>& freqs, const ov::Output<ov::Node>& selected) {
+    auto shape = std::make_shared<ov::op::v3::ShapeOf>(freqs, ov::element::i64);
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {0});
+    auto size = std::make_shared<ov::op::v1::ReduceProd>(shape, axis, false);
+    auto start = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
+    auto step = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
+    auto range = std::make_shared<ov::op::v4::Range>(start, size, step, ov::element::i64);
+    auto indices = std::make_shared<ov::op::v1::Reshape>(range, shape, false);
+    auto flat_shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
+    auto index_shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {-1, 1});
+    auto flat_data = std::make_shared<ov::op::v1::Reshape>(freqs, flat_shape, false);
+    auto flat_updates = std::make_shared<ov::op::v1::Reshape>(selected, flat_shape, false);
+    auto flat_indices = std::make_shared<ov::op::v1::Reshape>(mrope_component(indices, 0), index_shape, false);
+    auto scatter = std::make_shared<ov::op::v3::ScatterNDUpdate>(flat_data, flat_indices, flat_updates);
+    auto assigned = std::make_shared<ov::op::v1::Reshape>(scatter, shape, false);
+    return mrope_component(assigned, 0);
+}
+
+ov::Output<ov::Node> make_mrope_section_selection(const ov::Output<ov::Node>& trig) {
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {-1});
+    auto lengths = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{6}, {2, 3, 3, 2, 3, 3});
+    auto split = std::make_shared<ov::op::v1::VariadicSplit>(trig, axis, lengths);
+    ov::OutputVector sections;
+    for (size_t i = 0; i < 6; ++i) {
+        sections.push_back(mrope_component(split->output(i), i % 3));
+    }
+    return std::make_shared<ov::op::v0::Concat>(sections, -1);
+}
+
+std::shared_ptr<ov::Model> make_mrope_results(const ov::Output<ov::Node>& sin,
+                                              const ov::Output<ov::Node>& cos,
+                                              const std::shared_ptr<ov::op::v0::Parameter>& position_ids,
+                                              MRopeForm form) {
+    ov::OutputVector outputs{sin, cos};
+    if (form == MRopeForm::Qwen25VL) {
+        outputs = {make_mrope_section_selection(sin), make_mrope_section_selection(cos)};
+    }
+    return std::make_shared<ov::Model>(outputs, ov::ParameterVector{position_ids});
+}
+
+std::shared_ptr<ov::Model> make_mrope_trig_model(const ov::Output<ov::Node>& x,
+                                                 const ov::Output<ov::Node>& y,
+                                                 const std::shared_ptr<ov::op::v0::Parameter>& position_ids,
+                                                 MRopeForm form = MRopeForm::Qwen3VL) {
+    auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{x, y}, -1);
+    auto sin = std::make_shared<ov::op::v0::Sin>(concat);
+    auto cos = std::make_shared<ov::op::v0::Cos>(concat);
+    return make_mrope_results(sin, cos, position_ids, form);
+}
+
+std::shared_ptr<ov::Model> make_mrope_model(MRopeForm form,
+                                            size_t sequence_length = 4,
+                                            const ov::element::Type& position_type = ov::element::i64,
+                                            bool convert_inv_freq = false) {
+    auto position_ids =
+        std::make_shared<ov::op::v0::Parameter>(position_type,
+                                                ov::Shape{form == MRopeForm::Qwen35 ? 4u : 3u, 1, sequence_length});
+    auto freqs =
+        make_mrope_freqs(make_mrope_positions(position_ids, form), mrope_frequency_count(form), convert_inv_freq);
+    auto selected = form == MRopeForm::Qwen25VL
+                        ? freqs
+                        : make_mrope_interleaved_selection(freqs, form == MRopeForm::Qwen3VL ? 3 : 2);
+    return make_mrope_trig_model(selected, selected, position_ids, form);
+}
+
+std::shared_ptr<ov::Model> make_mrope_cache_reference(MRopeForm form,
+                                                      size_t max_prompt_len,
+                                                      size_t sequence_length = 4,
+                                                      const ov::element::Type& position_type = ov::element::i64,
+                                                      bool convert_inv_freq = false) {
+    auto position_ids =
+        std::make_shared<ov::op::v0::Parameter>(position_type,
+                                                ov::Shape{form == MRopeForm::Qwen35 ? 4u : 3u, 1, sequence_length});
+    auto positions = make_mrope_positions(position_ids, form);
+    auto inv_freq = make_mrope_inv_freq_values(mrope_frequency_count(form));
+    if (convert_inv_freq) {
+        for (auto& value : inv_freq) {
+            value = static_cast<float>(ov::float16{value});
+        }
+    }
+    const size_t width = 2 * inv_freq.size();
+    std::vector<ov::float16> cos_values(max_prompt_len * width);
+    std::vector<ov::float16> sin_values(max_prompt_len * width);
+    for (size_t m = 0; m < max_prompt_len; ++m) {
+        for (size_t k = 0; k < width; ++k) {
+            const auto angle = inv_freq[k % inv_freq.size()] * static_cast<float>(m);
+            cos_values[m * width + k] = ov::float16{std::cos(angle)};
+            sin_values[m * width + k] = ov::float16{std::sin(angle)};
+        }
+    }
+    const ov::Shape table_shape{1, max_prompt_len, width};
+    auto cos_table = ov::op::v0::Constant::create(ov::element::f16, table_shape, cos_values);
+    auto sin_table = ov::op::v0::Constant::create(ov::element::f16, table_shape, sin_values);
+    std::shared_ptr<ov::op::v0::Constant> mask;
+    if (form != MRopeForm::Qwen25VL) {
+        const std::vector<size_t> components = form == MRopeForm::Qwen3VL
+                                                   ? std::vector<size_t>{0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 0, 0}
+                                                   : std::vector<size_t>{0, 1, 2, 0, 1, 2, 0, 0};
+        std::vector<ov::float16> values(3 * width, ov::float16{0.0f});
+        for (size_t c = 0; c < width; ++c) {
+            values[components[c % components.size()] * width + c] = ov::float16{1.0f};
+        }
+        mask = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{3, 1, 1, width}, values);
+    }
+    auto gather_axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
+    auto squeeze_axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {0});
+    auto reduce_axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {0});
+    auto lookup = [&](const ov::Output<ov::Node>& table) {
+        auto gather = std::make_shared<ov::op::v8::Gather>(table, positions, gather_axis);
+        std::shared_ptr<ov::Node> rows = std::make_shared<ov::op::v0::Squeeze>(gather, squeeze_axis);
+        if (mask) {
+            auto multiply = std::make_shared<ov::op::v1::Multiply>(rows, mask);
+            rows = std::make_shared<ov::op::v1::ReduceSum>(multiply, reduce_axis, false);
+        }
+        return std::make_shared<ov::op::v0::Convert>(rows, ov::element::f32);
+    };
+    auto cos = lookup(cos_table);
+    auto sin = lookup(sin_table);
+    return make_mrope_results(sin, cos, position_ids, form);
+}
+
+class MRopeCacheTest : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+        comparator.enable(FunctionsComparator::ATTRIBUTES);
+        manager.register_pass<pc::RopeCache>(16);
+    }
+
+    void expect_cache(MRopeForm form,
+                      size_t sequence_length = 4,
+                      const ov::element::Type& position_type = ov::element::i64,
+                      bool convert_inv_freq = false) {
+        model = make_mrope_model(form, sequence_length, position_type, convert_inv_freq);
+        model_ref = make_mrope_cache_reference(form, 16, sequence_length, position_type, convert_inv_freq);
+    }
+};
+
+TEST_F(MRopeCacheTest, RopeCacheTransformsQwen25VLSectionsAfterSinCos) {
+    expect_cache(MRopeForm::Qwen25VL);
+}
+
+TEST_F(MRopeCacheTest, RopeCacheTransformsQwen3VLInterleavedSelection) {
+    expect_cache(MRopeForm::Qwen3VL);
+}
+
+TEST_F(MRopeCacheTest, RopeCacheTransformsQwen35SlicedPositions) {
+    expect_cache(MRopeForm::Qwen35);
+}
+
+TEST_F(MRopeCacheTest, RopeCacheTransformsQwen3VLGenerateShape) {
+    expect_cache(MRopeForm::Qwen3VL, 1);
+}
+
+TEST_F(MRopeCacheTest, RopeCacheTransformsQwen25VLI32Positions) {
+    expect_cache(MRopeForm::Qwen25VL, 4, ov::element::i32);
+}
+
+TEST_F(MRopeCacheTest, RopeCacheTransformsMRopeConvertedF16InvFreq) {
+    expect_cache(MRopeForm::Qwen35, 4, ov::element::i64, true);
+}
+
+TEST_F(MRopeCacheTest, RopeCacheTransformsQwen3VLExportBroadcastAndGatherAssign) {
+    auto positions = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{3, 1, 4});
+    auto freqs = make_mrope_freqs(positions, 12);
+    auto x = make_mrope_gather_assign(freqs, make_mrope_interleaved_selection(freqs, 3, true));
+    model = make_mrope_trig_model(x, x, positions);
+    model_ref = make_mrope_cache_reference(MRopeForm::Qwen3VL, 16);
+}
+
+TEST_F(MRopeCacheTest, RopeCacheLeavesMRopeComponentDependentInvFreqUntouched) {
+    auto positions = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{3, 1, 2});
+    auto inv_freq = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{3, 1, 1, 1}, {1.0f, 0.1f, 0.01f});
+    auto target = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {3, 1, 3, 1});
+    auto broadcast = std::make_shared<ov::op::v3::Broadcast>(inv_freq, target, ov::op::BroadcastType::NUMPY);
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {2});
+    auto unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(positions, axis);
+    auto convert = std::make_shared<ov::op::v0::Convert>(unsqueeze, ov::element::f32);
+    auto matmul = std::make_shared<ov::op::v0::MatMul>(broadcast, convert, false, false);
+    auto order = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 1, 3, 2});
+    auto t = std::make_shared<ov::op::v1::Transpose>(matmul, order);
+    ASSERT_EQ(t->get_shape(), (ov::Shape{3, 1, 2, 3}));
+    model = make_mrope_trig_model(t, t, positions);
+}
+
+TEST_F(MRopeCacheTest, RopeCacheLeavesMRopeBatchContractingMatMulUntouched) {
+    auto positions = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{3, 2, 2});
+    auto inv_freq = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, 3, 1}, {1.0f, 0.1f, 0.01f});
+    auto target = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {3, 2, 3, 2});
+    auto broadcast = std::make_shared<ov::op::v3::Broadcast>(inv_freq, target, ov::op::BroadcastType::NUMPY);
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+    auto unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(positions, axis);
+    auto convert = std::make_shared<ov::op::v0::Convert>(unsqueeze, ov::element::f32);
+    auto matmul = std::make_shared<ov::op::v0::MatMul>(broadcast, convert, false, false);
+    auto order = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 1, 3, 2});
+    auto t = std::make_shared<ov::op::v1::Transpose>(matmul, order);
+    ASSERT_EQ(t->get_shape(), (ov::Shape{3, 2, 2, 3}));
+    model = make_mrope_trig_model(t, t, positions);
+}
+
+TEST_F(MRopeCacheTest, RopeCacheLeavesMRopeConstantScatterUpdateUntouched) {
+    auto positions = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{3, 1, 4});
+    auto x0 = mrope_component(make_mrope_freqs(positions, 8), 0);
+    auto indices = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1, 3}, {0, 0, 0});
+    auto updates = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1}, {1.0f});
+    auto x = std::make_shared<ov::op::v3::ScatterNDUpdate>(x0, indices, updates);
+    model = make_mrope_trig_model(x, x, positions);
+}
+
+TEST_F(MRopeCacheTest, RopeCacheLeavesMRopeValueDependentIndexUntouched) {
+    auto positions = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{3, 1, 4});
+    auto freqs = make_mrope_freqs(positions, 8);
+    auto t = mrope_component(mrope_component(mrope_component(mrope_component(freqs, 0), 0), 0), 0);
+    auto threshold = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1000.0f});
+    auto greater = std::make_shared<ov::op::v1::Greater>(t, threshold);
+    auto index = std::make_shared<ov::op::v0::Convert>(greater, ov::element::i64);
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
+    auto x = std::make_shared<ov::op::v8::Gather>(freqs, index, axis);
+    model = make_mrope_trig_model(x, x, positions);
+}
+
+TEST_F(MRopeCacheTest, RopeCacheLeavesMRopeBooleanPositionsUntouched) {
+    model = make_mrope_model(MRopeForm::Qwen3VL, 4, ov::element::boolean);
+}
+
+TEST_F(MRopeCacheTest, RopeCacheLeavesMRopeConstantConcatColumnUntouched) {
+    auto positions = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{3, 1, 4});
+    auto x0 = mrope_component(make_mrope_freqs(positions, 8), 0);
+    auto start = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {0});
+    auto stop = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {7});
+    auto step = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
+    auto slice = std::make_shared<ov::op::v8::Slice>(x0, start, stop, step, axis);
+    auto column = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 4, 1}, {0.0f});
+    auto x = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{slice, column}, -1);
+    ASSERT_EQ(x->get_shape(), (ov::Shape{1, 4, 8}));
+    model = make_mrope_trig_model(x, x, positions);
+}
+
+TEST_F(MRopeCacheTest, RopeCacheLeavesMRopeRandomComponentUntouched) {
+    auto positions = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{3, 1, 4});
+    auto freqs = make_mrope_freqs(positions, 12);
+    auto shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{0}, std::vector<int64_t>{});
+    auto min = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
+    auto max = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {3});
+    auto index = std::make_shared<ov::op::v8::RandomUniform>(shape, min, max, ov::element::i64, 1, 2);
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
+    auto x = std::make_shared<ov::op::v8::Gather>(freqs, index, axis);
+    model = make_mrope_trig_model(x, x, positions);
+}
+
+TEST_F(MRopeCacheTest, RopeCacheLeavesMRopeNonFiniteTableUntouched) {
+    auto positions = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{3, 1, 1});
+    auto inv_freq = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, 1, 1}, {1e38f});
+    auto target = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {3, 1, 1, 1});
+    auto broadcast = std::make_shared<ov::op::v3::Broadcast>(inv_freq, target, ov::op::BroadcastType::BIDIRECTIONAL);
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {2});
+    auto unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(positions, axis);
+    auto convert = std::make_shared<ov::op::v0::Convert>(unsqueeze, ov::element::f32);
+    auto matmul = std::make_shared<ov::op::v0::MatMul>(broadcast, convert, false, false);
+    auto order = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 1, 3, 2});
+    auto freqs = std::make_shared<ov::op::v1::Transpose>(matmul, order);
+    auto x = mrope_component(freqs, 0);
+    model = make_mrope_trig_model(x, x, positions);
+}
+
+TEST_F(MRopeCacheTest, RopeCacheLeavesMRopeEmptySequenceUntouched) {
+    auto positions = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{3, 1, 0});
+    auto freqs = make_mrope_freqs(positions, 8);
+    ASSERT_EQ(freqs.get_shape(), (ov::Shape{3, 1, 0, 8}));
+    auto x = mrope_component(freqs, 0);
+    model = make_mrope_trig_model(x, x, positions);
+}
+
+TEST_F(MRopeCacheTest, RopeCacheLeavesMRopePermutedColumnsUntouched) {
+    auto positions = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{3, 1, 4});
+    auto t = mrope_component(make_mrope_freqs(positions, 8), 0);
+    auto indices = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{8}, {7, 6, 5, 4, 3, 2, 1, 0});
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {-1});
+    auto x = std::make_shared<ov::op::v8::Gather>(t, indices, axis);
+    model = make_mrope_trig_model(x, x, positions);
+}
+
+TEST_F(MRopeCacheTest, RopeCacheLeavesMRopeFloatArithmeticUntouched) {
+    auto positions = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{3, 1, 4});
+    auto t = mrope_component(make_mrope_freqs(positions, 8), 0);
+    auto factor = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {2.0f});
+    auto x = std::make_shared<ov::op::v1::Multiply>(t, factor);
+    model = make_mrope_trig_model(x, x, positions);
+}
+
+TEST_F(MRopeCacheTest, RopeCacheLeavesMRopeNonDuplicatingConcatUntouched) {
+    auto positions = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{3, 1, 4});
+    auto freqs = make_mrope_freqs(positions, 8);
+    model = make_mrope_trig_model(mrope_component(freqs, 0), mrope_component(freqs, 1), positions);
+}
+
+TEST_F(MRopeCacheTest, RopeCacheLeavesMRopePermutedRowsUntouched) {
+    auto positions = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{3, 1, 4});
+    auto t = mrope_component(make_mrope_freqs(positions, 8), 0);
+    auto indices = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {3, 2, 1, 0});
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
+    auto x = std::make_shared<ov::op::v8::Gather>(t, indices, axis);
+    model = make_mrope_trig_model(x, x, positions);
+}
+
+TEST_F(MRopeCacheTest, RopeCacheLeavesMRopeUnpairedCosUntouched) {
+    model = make_mrope_model(MRopeForm::Qwen3VL);
+    model->remove_result(model->get_results()[0]);
+}
+
+TEST_F(MRopeCacheTest, RopeCacheLeavesMRopeUnpairedSinUntouched) {
+    model = make_mrope_model(MRopeForm::Qwen3VL);
+    model->remove_result(model->get_results()[1]);
+}
+
+class MRopeCacheNumericalTest : public testing::TestWithParam<MRopeForm> {};
+
+TEST_P(MRopeCacheNumericalTest, RopeCachePreservesValuesAtLargePositions) {
+    const auto original = make_mrope_model(GetParam(), 6);
+    const auto transformed = original->clone();
+    ov::pass::Manager manager;
+    manager.register_pass<pc::RopeCache>(4100);
+    manager.run_passes(transformed);
+    EXPECT_EQ(count_ops_of_type_sin_cos(transformed), 0u);
+
+    const std::vector<int64_t> position_values{0, 1, 2047, 2048, 2049, 4096};
+    ov::Tensor positions(ov::element::i64, original->get_parameters()[0]->get_shape());
+    auto* data = positions.data<int64_t>();
+    for (size_t row = 0; row < positions.get_shape()[0]; ++row) {
+        for (size_t s = 0; s < position_values.size(); ++s) {
+            data[row * position_values.size() + s] = position_values[(s + row) % position_values.size()];
+        }
+    }
+    ov::TensorVector expected;
+    ov::TensorVector actual;
+    ASSERT_EQ(original->get_output_size(), transformed->get_output_size());
+    for (size_t i = 0; i < original->get_output_size(); ++i) {
+        ASSERT_EQ(original->get_output_shape(i), transformed->get_output_shape(i));
+        ASSERT_EQ(original->get_output_element_type(i), ov::element::f32);
+        ASSERT_EQ(transformed->get_output_element_type(i), ov::element::f32);
+        expected.emplace_back(ov::element::f32, original->get_output_shape(i));
+        actual.emplace_back(ov::element::f32, transformed->get_output_shape(i));
+    }
+    ASSERT_TRUE(original->evaluate(expected, ov::TensorVector{positions}));
+    ASSERT_TRUE(transformed->evaluate(actual, ov::TensorVector{positions}));
+    for (size_t i = 0; i < expected.size(); ++i) {
+        const auto* expected_data = expected[i].data<const float>();
+        const auto* actual_data = actual[i].data<const float>();
+        for (size_t j = 0; j < expected[i].get_size(); ++j) {
+            EXPECT_NEAR(expected_data[j], actual_data[j], 2e-3f) << "output " << i << ", element " << j;
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(MRope,
+                         MRopeCacheNumericalTest,
+                         testing::Values(MRopeForm::Qwen25VL, MRopeForm::Qwen3VL, MRopeForm::Qwen35),
+                         [](const testing::TestParamInfo<MRopeForm>& info) {
+                             switch (info.param) {
+                             case MRopeForm::Qwen25VL:
+                                 return "Qwen25VL";
+                             case MRopeForm::Qwen3VL:
+                                 return "Qwen3VL";
+                             case MRopeForm::Qwen35:
+                                 return "Qwen35";
+                             }
+                             return "Unknown";
+                         });
 
 std::shared_ptr<ov::Model> make_longrope_no_broadcast_model(bool v5) {
     return v5 ? make_longrope_v5_model({1.0f, 2.0f}, {4.0f, 5.0f}, {0.5f, 1.0f}, {2.0f}, 1, false)

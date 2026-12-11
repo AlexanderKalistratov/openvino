@@ -5,11 +5,18 @@
 #include "pre_compute.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <functional>
 #include <limits>
+#include <numeric>
 
 #include "../../logging.hpp"
 #include "../../orc.hpp"
+#include "openvino/core/rt_info.hpp"
 #include "openvino/op/ops.hpp"
+#include "openvino/op/util/multi_subgraph_base.hpp"
+#include "openvino/op/util/op_types.hpp"
+#include "openvino/op/util/read_value_base.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
@@ -290,6 +297,462 @@ ov::npuw::patterns::pre_compute::RopePatternLLama2::RopePatternLLama2() : matche
 
     matcher.register_patterns({output_sin, output_cos}, make_matcher_callback(output_sin, output_cos));
 }
+
+namespace {
+// mRoPE frequencies: Transpose(MatMul(inv_freq, positions), {0, 1, 3, 2}) -> [P, B, S, F].
+struct MRopeFreqs {
+    std::shared_ptr<ov::Node> transpose;
+    std::shared_ptr<ov::Node> inv_freq;
+    ov::Output<ov::Node> positions;  // [P, B, S] integer position components
+    size_t P = 0, B = 0, S = 0, F = 0;
+};
+
+std::optional<MRopeFreqs> match_mrope_freqs(const std::shared_ptr<ov::Node>& node) {
+    if (!ov::is_type<ov::op::v1::Transpose>(node)) {
+        return std::nullopt;
+    }
+    auto inv_freq = opp::wrap_type<ov::op::v0::Constant>();
+    auto inv_freq_convert = opp::optional<ov::op::v0::Convert>({inv_freq->output(0)});
+    auto broadcast = opp::optional<ov::op::v1::Broadcast, ov::op::v3::Broadcast>({inv_freq_convert, opp::any_input()});
+    auto position_ids = opp::wrap_type<ov::op::v0::Parameter>();
+    // Qwen3.5 takes [3, B, S] from a [4, B, S] position input.
+    auto position_slice = opp::optional<ov::op::v8::Slice>({position_ids,
+                                                            opp::wrap_type<ov::op::v0::Constant>(),
+                                                            opp::wrap_type<ov::op::v0::Constant>(),
+                                                            opp::wrap_type<ov::op::v0::Constant>(),
+                                                            opp::wrap_type<ov::op::v0::Constant>()});
+    auto unsqueeze = opp::wrap_type<ov::op::v0::Unsqueeze>({position_slice, opp::wrap_type<ov::op::v0::Constant>()});
+    auto convert = opp::wrap_type<ov::op::v0::Convert>({unsqueeze});
+    auto matmul = opp::wrap_type<ov::op::v0::MatMul>({broadcast, convert});
+    auto order = opp::wrap_type<ov::op::v0::Constant>();
+    auto transpose = opp::wrap_type<ov::op::v1::Transpose>({matmul, order});
+
+    opp::Matcher m(transpose, "mrope-freqs");
+    if (!m.match(node->output(0))) {
+        return std::nullopt;
+    }
+    const auto& map = m.get_pattern_value_map();
+    const auto order_values =
+        ov::as_type_ptr<ov::op::v0::Constant>(map.at(order).get_node_shared_ptr())->cast_vector<int64_t>();
+    if (order_values != std::vector<int64_t>{0, 1, 3, 2}) {
+        return std::nullopt;
+    }
+    auto matmul_node = ov::as_type_ptr<ov::op::v0::MatMul>(map.at(matmul).get_node_shared_ptr());
+    if (matmul_node->get_transpose_a() || matmul_node->get_transpose_b()) {
+        return std::nullopt;
+    }
+
+    MRopeFreqs freqs;
+    freqs.transpose = node;
+    freqs.inv_freq = map.at(inv_freq).get_node_shared_ptr();
+    auto unsqueeze_node = map.at(unsqueeze).get_node_shared_ptr();
+    freqs.positions = unsqueeze_node->input_value(0);
+
+    // The table is valid only if T[a, b, s, j] == inv_freq[j] * positions[a, b, s]. This holds
+    // for inv_freq [1, 1, F, 1] (only replicated by the Broadcast) times positions
+    // [P, B, 1, S]: the MatMul contracts a dimension of size 1.
+    const auto& inv_freq_shape = freqs.inv_freq->get_shape();
+    if (inv_freq_shape.size() != 4 || inv_freq_shape[0] != 1 || inv_freq_shape[1] != 1 || inv_freq_shape[3] != 1 ||
+        inv_freq_shape[2] == 0) {
+        return std::nullopt;
+    }
+    freqs.F = inv_freq_shape[2];
+    if (const auto it = map.find(broadcast); it != map.end()) {
+        if (auto bcast = ov::as_type_ptr<ov::op::util::BroadcastBase>(it->second.get_node_shared_ptr())) {
+            const auto mode = bcast->get_broadcast_spec().m_type;
+            if (mode != ov::op::BroadcastType::NUMPY && mode != ov::op::BroadcastType::BIDIRECTIONAL) {
+                return std::nullopt;
+            }
+        }
+    }
+
+    const auto& pos_shape = freqs.positions.get_partial_shape();
+    const auto& out_shape = node->get_output_partial_shape(0);
+    const auto pos_type = freqs.positions.get_element_type();
+    if (!pos_shape.is_static() || !out_shape.is_static() || pos_shape.size() != 3 ||
+        node->get_output_element_type(0) != ov::element::f32 ||
+        (pos_type != ov::element::i32 && pos_type != ov::element::i64)) {
+        return std::nullopt;
+    }
+    freqs.P = pos_shape[0].get_length();
+    freqs.B = pos_shape[1].get_length();
+    freqs.S = pos_shape[2].get_length();
+    if (freqs.P == 0 || freqs.B == 0 || freqs.S == 0) {
+        return std::nullopt;
+    }
+    const auto& unsqueeze_shape = unsqueeze_node->get_output_partial_shape(0);
+    const auto& lhs_shape = matmul_node->get_input_partial_shape(0);
+    if (unsqueeze_shape != ov::PartialShape{ov::Shape{freqs.P, freqs.B, 1, freqs.S}} || !lhs_shape.is_static() ||
+        lhs_shape.size() != 4 || lhs_shape[2] != static_cast<int64_t>(freqs.F) || lhs_shape[3] != 1 ||
+        out_shape.to_shape() != ov::Shape{freqs.P, freqs.B, freqs.S, freqs.F}) {
+        return std::nullopt;
+    }
+    return freqs;
+}
+
+// Ops that only move or copy values from their data inputs; their other inputs (indices,
+// axes, shapes) only control which elements are copied. Returns the data input ports, or
+// nothing for any other op. A probe can read which element such an op copies, but not
+// the result of arithmetic.
+std::optional<std::vector<size_t>> data_movement_inputs(const ov::Node* node) {
+    if (const auto scatter = ov::as_type<const ov::op::v15::ScatterNDUpdate>(node)) {
+        if (scatter->get_reduction() != ov::op::v15::ScatterNDUpdate::Reduction::NONE) {
+            return std::nullopt;
+        }
+        return std::vector<size_t>{0, 2};
+    }
+    if (ov::is_type_any_of<ov::op::v3::ScatterNDUpdate, ov::op::v3::ScatterUpdate>(node)) {
+        return std::vector<size_t>{0, 2};
+    }
+    if (ov::is_type<ov::op::v0::Concat>(node)) {
+        std::vector<size_t> all(node->get_input_size());
+        std::iota(all.begin(), all.end(), size_t{0});
+        return all;
+    }
+    if (ov::is_type_any_of<ov::op::v1::Gather,
+                           ov::op::v7::Gather,
+                           ov::op::v8::Gather,
+                           ov::op::v8::Slice,
+                           ov::op::v1::StridedSlice,
+                           ov::op::v1::Reshape,
+                           ov::op::v0::Squeeze,
+                           ov::op::v15::Squeeze,
+                           ov::op::v0::Unsqueeze,
+                           ov::op::v1::Transpose,
+                           ov::op::v1::Broadcast,
+                           ov::op::v3::Broadcast,
+                           ov::op::v1::Split,
+                           ov::op::v1::VariadicSplit,
+                           ov::op::v0::Tile>(node)) {
+        return std::vector<size_t>{0};
+    }
+    return std::nullopt;
+}
+
+// The subgraph between the frequencies T and the duplicated value X, copied into a model
+// with one Parameter in place of T.
+struct MRopeSelection {
+    MRopeFreqs freqs;
+    std::shared_ptr<ov::Model> probe_model;  // nullptr when X is T itself
+};
+
+// Copies the subgraph X <- T. Each value is either control (computed from Constants and
+// static shapes only) or data (copied from T). Data must flow only through the data inputs
+// of data-movement ops, and these inputs must take only data. So each element of X is a
+// copy of one element of T, at a position that does not depend on the values of T.
+std::optional<MRopeSelection> extract_mrope_selection(const ov::Output<ov::Node>& x) {
+    constexpr size_t max_nodes = 512;
+
+    struct Copied {
+        ov::Output<ov::Node> value;
+        bool data;
+    };
+    std::optional<MRopeFreqs> freqs;
+    std::shared_ptr<ov::op::v0::Parameter> probe_input;
+    std::unordered_map<ov::Node*, std::pair<std::shared_ptr<ov::Node>, bool>> clones;
+    size_t visited = 0;
+
+    std::function<std::optional<Copied>(const ov::Output<ov::Node>&)> copy;
+    copy = [&](const ov::Output<ov::Node>& value) -> std::optional<Copied> {
+        auto node = value.get_node_shared_ptr();
+        if (freqs && node == freqs->transpose) {
+            return Copied{probe_input->output(0), true};
+        }
+        if (auto it = clones.find(node.get()); it != clones.end()) {
+            return Copied{it->second.first->output(value.get_index()), it->second.second};
+        }
+        if (++visited > max_nodes) {
+            return std::nullopt;
+        }
+        std::shared_ptr<ov::Node> clone;
+        bool data = false;
+        if (ov::is_type<ov::op::v0::Constant>(node)) {
+            clone = node->clone_with_new_inputs({});
+        } else if (ov::is_type_any_of<ov::op::v0::ShapeOf, ov::op::v3::ShapeOf>(node) &&
+                   node->get_input_partial_shape(0).is_static()) {
+            // A static shape is control, also if it is the shape of T or of a copy of T.
+            const auto shape = node->get_input_shape(0);
+            clone = ov::op::v0::Constant::create(node->get_output_element_type(0),
+                                                 ov::Shape{shape.size()},
+                                                 std::vector<int64_t>(shape.begin(), shape.end()));
+        } else if (auto match = match_mrope_freqs(node)) {
+            if (freqs) {
+                return std::nullopt;  // a second frequency source
+            }
+            freqs = std::move(match);
+            probe_input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, node->get_output_shape(0));
+            return Copied{probe_input->output(0), true};
+        } else {
+            if (node->get_input_size() == 0 || ov::op::util::is_parameter(node)) {
+                return std::nullopt;  // the selection must depend on T and Constants only
+            }
+            // The probe evaluates the selection once. A value that can change between
+            // inferences (random, state, subgraph) must not become a fixed mask.
+            if (ov::is_type_any_of<ov::op::v8::RandomUniform, ov::op::util::ReadValueBase>(node) ||
+                ov::op::util::is_sink(node) || ov::is_type<ov::op::util::MultiSubGraphOp>(node)) {
+                return std::nullopt;
+            }
+            ov::OutputVector inputs;
+            std::vector<bool> input_is_data;
+            for (const auto& input : node->input_values()) {
+                auto copied = copy(input);
+                if (!copied) {
+                    return std::nullopt;
+                }
+                inputs.push_back(copied->value);
+                input_is_data.push_back(copied->data);
+            }
+            data = std::any_of(input_is_data.begin(), input_is_data.end(), [](bool d) {
+                return d;
+            });
+            if (data) {
+                const auto data_ports = data_movement_inputs(node.get());
+                if (!data_ports) {
+                    return std::nullopt;
+                }
+                for (size_t port = 0; port < input_is_data.size(); port++) {
+                    const bool is_data_port =
+                        std::find(data_ports->begin(), data_ports->end(), port) != data_ports->end();
+                    if (input_is_data[port] != is_data_port) {
+                        return std::nullopt;  // constant values in the data, or control from T values
+                    }
+                }
+            }
+            clone = node->clone_with_new_inputs(inputs);
+        }
+        clones[node.get()] = {clone, data};
+        return Copied{clone->output(value.get_index()), data};
+    };
+
+    // X itself may be T: the components are selected after Sin/Cos (Qwen2.5-VL).
+    if (auto match = match_mrope_freqs(x.get_node_shared_ptr())) {
+        return MRopeSelection{std::move(*match), nullptr};
+    }
+    auto probe_output = copy(x);
+    if (!probe_output || !probe_output->data || !freqs) {
+        return std::nullopt;
+    }
+    auto result = std::make_shared<ov::op::v0::Result>(probe_output->value);
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{probe_input});
+    return MRopeSelection{std::move(*freqs), model};
+}
+
+// Runs the selection model on `probe` and returns its [B, S, F] output, or nothing on failure.
+std::optional<ov::Tensor> run_probe(const std::shared_ptr<ov::Model>& model, const ov::Tensor& probe) {
+    const auto& result = model->get_results().front();
+    if (result->get_output_partial_shape(0).is_dynamic() || result->get_output_element_type(0) != ov::element::f32) {
+        return std::nullopt;
+    }
+    ov::TensorVector outputs{ov::Tensor(ov::element::f32, result->get_output_shape(0))};
+    try {
+        if (!model->evaluate(outputs, ov::TensorVector{probe})) {
+            return std::nullopt;
+        }
+    } catch (const std::exception& e) {
+        LOG_DEBUG("mRoPE selection probe failed: " << e.what());
+        return std::nullopt;
+    }
+    return outputs.front();
+}
+
+// Finds, for each column j of X [B, S, F], the component a with X[b, s, j] == T[a, b, s, j]
+// for all b and s. The first probe encodes (a, j), the second one (b, s); both are
+// exact in f32. Returns nothing if X is not such a column-wise selection of T.
+std::optional<std::vector<size_t>> probe_mrope_components(const MRopeSelection& sel) {
+    const auto& f = sel.freqs;
+    const size_t rows = f.B * f.S;
+    constexpr size_t max_exact = size_t{1} << 24;  // integers stay exact in f32 below this
+    if (f.P * f.F + 1 >= max_exact || rows + 1 >= max_exact) {
+        return std::nullopt;
+    }
+    const ov::Shape t_shape{f.P, f.B, f.S, f.F};
+    ov::Tensor probe_col(ov::element::f32, t_shape);
+    ov::Tensor probe_row(ov::element::f32, t_shape);
+    auto* pc = probe_col.data<float>();
+    auto* pr = probe_row.data<float>();
+    for (size_t a = 0; a < f.P; a++) {
+        for (size_t r = 0; r < rows; r++) {
+            for (size_t j = 0; j < f.F; j++) {
+                const size_t i = (a * rows + r) * f.F + j;
+                // +1 keeps a zero fill (e.g. a broadcast Constant) from passing as element 0.
+                pc[i] = static_cast<float>(a * f.F + j + 1);
+                pr[i] = static_cast<float>(r + 1);
+            }
+        }
+    }
+    const auto out_col = run_probe(sel.probe_model, probe_col);
+    const auto out_row = run_probe(sel.probe_model, probe_row);
+    if (!out_col || !out_row || out_col->get_shape() != ov::Shape{f.B, f.S, f.F}) {
+        return std::nullopt;
+    }
+
+    const auto* oc = out_col->data<const float>();
+    const auto* orow = out_row->data<const float>();
+    std::vector<size_t> components(f.F);
+    for (size_t j = 0; j < f.F; j++) {
+        // Check the range before the conversion to an integer.
+        if (!(oc[j] >= 1.0f && oc[j] <= static_cast<float>(f.P * f.F))) {
+            return std::nullopt;
+        }
+        const auto code = static_cast<size_t>(oc[j]);
+        if (oc[j] != static_cast<float>(code) || (code - 1) % f.F != j) {
+            return std::nullopt;
+        }
+        components[j] = (code - 1) / f.F;
+    }
+    for (size_t r = 0; r < rows; r++) {
+        for (size_t j = 0; j < f.F; j++) {
+            const size_t i = r * f.F + j;
+            if (oc[i] != oc[j] || orow[i] != static_cast<float>(r + 1)) {
+                return std::nullopt;
+            }
+        }
+    }
+    return components;
+}
+}  // namespace
+
+ov::npuw::patterns::pre_compute::RopePatternMRope::RopePatternMRope() : matcher("mrope-sin-cos-matcher") {
+    auto concat_dup = opp::wrap_type<ov::op::v0::Concat>({opp::any_input(), opp::any_input()});
+    auto output_sin = opp::wrap_type<ov::op::v0::Sin>({concat_dup});
+    auto output_cos = opp::wrap_type<ov::op::v0::Cos>({concat_dup});
+
+    bind_match = [OV_CAPTURE_CPY_AND_THIS](const auto& map_sin, const auto& map_cos) {
+        this->accept_match = false;
+        auto concat = ov::as_type_ptr<ov::op::v0::Concat>(map_sin.at(concat_dup).get_node_shared_ptr());
+        // Only torch.cat([x, x], dim=-1) duplicates the frequencies.
+        const auto rank = concat->get_output_partial_shape(0).rank();
+        if (concat->input_value(0) != concat->input_value(1) || rank.is_dynamic()) {
+            return;
+        }
+        auto axis = concat->get_axis();
+        if (axis < 0) {
+            axis += rank.get_length();
+        }
+        if (axis != rank.get_length() - 1) {
+            return;
+        }
+
+        auto selection = extract_mrope_selection(concat->input_value(0));
+        if (!selection) {
+            return;
+        }
+        std::vector<size_t> components;
+        if (selection->probe_model) {
+            auto probed = probe_mrope_components(*selection);
+            if (!probed) {
+                LOG_DEBUG("mRoPE candidate at " << concat->get_friendly_name()
+                                                << " is not a column-wise selection, skipped");
+                return;
+            }
+            components = std::move(*probed);
+        }
+
+        const auto& f = selection->freqs;
+        const ov::Shape expected_shape =
+            components.empty() ? ov::Shape{f.P, f.B, f.S, 2 * f.F} : ov::Shape{f.B, f.S, 2 * f.F};
+        const auto& sin_shape = concat->get_output_partial_shape(0);
+        if (!sin_shape.is_static() || sin_shape.to_shape() != expected_shape ||
+            !concat->get_output_element_type(0).is_real()) {
+            return;
+        }
+        this->matched_inv_freq = selection->freqs.inv_freq;
+        this->matched_position_ids = selection->freqs.positions.get_node_shared_ptr();
+        this->matched_sin = map_sin.at(output_sin).get_node_shared_ptr();
+        this->matched_cos = map_cos.at(output_cos).get_node_shared_ptr();
+        this->matched_concat = nullptr;
+        this->duplicate_freqs = true;
+        this->matched_num_components = selection->freqs.P;
+        this->matched_column_components.clear();
+        // The duplicated half uses the same components as the first half.
+        for (size_t c = 0; c < 2 * components.size(); c++) {
+            this->matched_column_components.push_back(components[c % components.size()]);
+        }
+        this->accept_match = true;
+
+        LOG_VERB("Rope found : sin=" << matched_sin->get_name() << ", cos=" << matched_cos->get_name()
+                                     << " (mRoPE, components=" << matched_num_components
+                                     << ", selected=" << !matched_column_components.empty() << ")");
+    };
+
+    auto callback = make_matcher_callback(output_sin, output_cos);
+    matcher.register_patterns({output_sin, output_cos}, [output_sin, output_cos, callback](const auto& matches) {
+        if (matches.count(output_sin) && matches.count(output_cos)) {
+            callback(matches);
+        }
+    });
+}
+
+namespace {
+// Replaces the mRoPE Sin/Cos [.., 2F] by rows of a [1, M, 2F] f16 cos/sin table, one row per
+// position component: [P, B, S, 2F]. Without a selection, these rows are the Sin/Cos output.
+// With a selection, column c takes the row of its component: an exact 0/1 mask Multiply and
+// a ReduceSum over P give [B, S, 2F].
+void replaceMRopeSinCosByCache(uint32_t max_prompt_len, const pre_compute::RopePatternMRope* rpe) {
+    const auto cache = makeCosSinCache(max_prompt_len, rpe->matched_inv_freq, true);
+    const auto positions = rpe->matched_position_ids->output(0);
+    const size_t P = rpe->matched_num_components;
+    const auto& columns = rpe->matched_column_components;
+
+    // The mask removes an unselected row only if its values are finite (0 * NaN = NaN).
+    // A table row is not finite only when position * inv_freq overflows f32.
+    if (!columns.empty()) {
+        for (const auto& table : cache) {
+            const auto values =
+                ov::as_type_ptr<ov::op::v0::Constant>(table.get_node_shared_ptr())->cast_vector<float>();
+            if (!std::all_of(values.begin(), values.end(), [](float v) {
+                    return std::isfinite(v);
+                })) {
+                LOG_WARN("mRoPE cache for " << rpe->matched_sin->get_friendly_name()
+                                            << " has non-finite values, Sin/Cos are kept");
+                return;
+            }
+        }
+    }
+
+    std::shared_ptr<ov::op::v0::Constant> mask;
+    if (!columns.empty()) {
+        std::vector<ov::float16> mask_values(P * columns.size(), ov::float16{0.0f});
+        for (size_t c = 0; c < columns.size(); c++) {
+            mask_values[columns[c] * columns.size() + c] = ov::float16{1.0f};
+        }
+        mask =
+            std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{P, 1, 1, columns.size()}, mask_values);
+    }
+
+    auto gather_axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
+    auto squeeze_axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {0});
+    auto reduce_axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {0});
+    auto make_replacement = [&](const ov::Output<ov::Node>& table, const std::shared_ptr<ov::Node>& trig) {
+        auto gather = std::make_shared<ov::op::v8::Gather>(table, positions, gather_axis);  // [1, P, B, S, 2F]
+        std::shared_ptr<ov::Node> rows = std::make_shared<ov::op::v0::Squeeze>(gather, squeeze_axis);
+        ov::NodeVector new_nodes{table.get_node_shared_ptr(), gather_axis, squeeze_axis, gather, rows};
+        if (mask) {
+            auto masked = std::make_shared<ov::op::v1::Multiply>(rows, mask);
+            rows = std::make_shared<ov::op::v1::ReduceSum>(masked, reduce_axis, false);
+            new_nodes.insert(new_nodes.end(), {mask, reduce_axis, masked, rows});
+        }
+        auto replacement = std::make_shared<ov::op::v0::Convert>(rows, trig->get_output_element_type(0));
+        new_nodes.push_back(replacement);
+        ov::copy_runtime_info(trig, new_nodes);
+        replacement->set_friendly_name(trig->get_friendly_name());
+        OPENVINO_ASSERT(replacement->get_output_partial_shape(0) == trig->get_output_partial_shape(0),
+                        "mRoPE cache output ",
+                        replacement->get_output_partial_shape(0),
+                        " does not match ",
+                        trig->get_friendly_name(),
+                        " output ",
+                        trig->get_output_partial_shape(0));
+        LOG_VERB("Rope " << trig->get_name() << " replaced by mRoPE cache node " << gather->get_name());
+        ov::replace_node(trig, replacement);
+    };
+
+    LOG_VERB("Making sin-cos cache of size: " << max_prompt_len << "x"
+                                              << ov::shape_size(rpe->matched_inv_freq->get_shape()) << " (mRoPE)");
+    make_replacement(cache[0], rpe->matched_cos);
+    make_replacement(cache[1], rpe->matched_sin);
+}
+}  // namespace
 
 ov::npuw::patterns::pre_compute::LongRopePatternPhi::LongRopePatternPhi() : matcher("sin-cos-matcher") {
     auto MakeConstant = []() {
@@ -585,6 +1048,13 @@ ov::npuw::patterns::pre_compute::RopeCacheMatcher::RopeCacheMatcher(const uint32
                         ov::as_type_ptr<ov::op::v0::Constant>(inv_freq[1])->cast_vector<float>());
     };
     long_rpe_v5->run_on_model(model);
+
+    // mRoPE runs last: the patterns above own every Sin/Cos that they match.
+    auto mrope = std::make_shared<RopePatternMRope>();
+    mrope->transform_cb = [&]() {
+        replaceMRopeSinCosByCache(max_prompt_len, mrope.get());
+    };
+    mrope->run_on_model(model);
 
     if (lr_cos_param) {
         model->add_parameters({lr_cos_param, lr_sin_param});
