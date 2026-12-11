@@ -108,6 +108,30 @@ public:
     }
 };
 
+// Multimodal RoPE (mRoPE) of the Qwen VL family (Qwen2.5-VL, Qwen3-VL, Qwen3.5):
+// position_ids [P, B, S] (P position components, e.g. t/h/w; optionally a Slice of a
+// larger position input) give the frequencies freqs = Transpose(MatMul(inv_freq,
+// position_ids)) [P, B, S, F]. Before Sin/Cos, freqs either go to the duplicating
+// Concat directly (Qwen2.5-VL: the section split happens after Sin/Cos), or through a
+// selection subgraph that takes each of the F columns from one component (Qwen3-VL and
+// Qwen3.5 interleave). The selection is found by evaluating that subgraph on a probe
+// tensor, not by matching its ops.
+class RopePatternMRope : public RopePatternDesc {
+    ov::pass::MultiMatcher matcher;
+
+public:
+    using RopePatternDesc::transform_cb;
+    // For each rotary column (2 * F entries): the position component it is taken from.
+    // Empty if the frequencies go to Sin/Cos without a selection.
+    std::vector<size_t> matched_column_components;
+    size_t matched_num_components = 0;
+
+    RopePatternMRope();
+    bool run_on_model(const std::shared_ptr<ov::Model>& m) {
+        return matcher.run_on_model(m);
+    }
+};
+
 class LongRopePatternPhi : public LongRopePatternDesc {
     ov::pass::MultiMatcher matcher;
 
