@@ -2562,6 +2562,20 @@ bool ov::npuw::CompiledModel::compile_for_success(std::size_t id, const std::vec
                     m_meta_devices[device].erase(seq_key);
                 }
             }
+            if (hfa->_big_tile_model_to_compile) {
+                if (supports_strides_for && !npu_device_str.empty()) {
+                    std::lock_guard<std::mutex> lock(m_props_mutex);
+                    auto strided_inputs =
+                        m_meta_devices[npu_device_str][ov::intel_npu::enable_strides_for.name()].as<std::string>();
+                    for (std::size_t part = 1; part < hfa->_big_tile_factor; ++part) {
+                        strided_inputs += "," + hfa_kv_part_input_name(HFATileInputId::K_TILE, part) + "," +
+                                          hfa_kv_part_input_name(HFATileInputId::V_TILE, part);
+                    }
+                    m_meta_devices[npu_device_str][ov::intel_npu::enable_strides_for.name()] = strided_inputs;
+                }
+                hfa->set_compiled_big_tile_model(
+                    make_wrapped(hfa->_big_tile_model_to_compile, "/hfa_big_tile", devices));
+            }
             hfa->set_compiled_final_tile_model(desc.compiled_model);
             LOG_INFO("Host flash attention compilation complete for Subgraph[" << id << "]");
 
@@ -2732,6 +2746,13 @@ void ov::npuw::CompiledModel::dump_subgraph_model(std::size_t id,
         std::string hfa_tile_model_dump_path = ov::util::path_join({dump_dir, hfa_tile_model_name}).string();
         ov::save_model(hfa_tile_model, hfa_tile_model_dump_path);
         LOG_INFO("Wrote " << hfa_tile_model_dump_path);
+
+        if (hfa->_big_tile_model_to_compile) {
+            const auto name = format_subgraph_name(id, funcall) + "_hfa_big_tile.xml";
+            const auto path = ov::util::path_join({dump_dir, name}).string();
+            ov::save_model(hfa->_big_tile_model_to_compile, path);
+            LOG_INFO("Wrote " << path);
+        }
 
         const auto& hfa_final_tile_model = hfa->_final_tile_model_to_compile;
         std::string hfa_final_tile_model_name = format_subgraph_name(id, funcall) + "_hfa_final_tile.xml";

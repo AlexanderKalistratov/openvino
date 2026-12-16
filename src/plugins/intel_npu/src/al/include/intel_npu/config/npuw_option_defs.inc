@@ -34,6 +34,7 @@ INTEL_NPU_NPUW_SIMPLE_OPT(NPUW_ATTN_HFA_FUSED, bool, false, ov::intel_npu::npuw:
 INTEL_NPU_NPUW_SIMPLE_OPT(NPUW_ATTN_HFA_MASK_SKIPPING, bool, false, ov::intel_npu::npuw::partitioning, attn_hfa_mask_skipping, "NPUW_ATTN_HFA_MASK_SKIPPING", ROOT, HIDDEN, UNCACHED, ALL)
 INTEL_NPU_NPUW_SIMPLE_OPT(NPUW_ATTN_HFA_ASYNC_TILES, bool, false, ov::intel_npu::npuw::partitioning, attn_hfa_async_tiles, "NPUW_ATTN_HFA_ASYNC_TILES", ROOT, HIDDEN, UNCACHED, ALL)
 INTEL_NPU_NPUW_SIMPLE_OPT(NPUW_ATTN_HFA_LANES, std::size_t, 1, ov::intel_npu::npuw::partitioning, attn_hfa_lanes, "NPUW_ATTN_HFA_LANES", ROOT, HIDDEN, UNCACHED, ALL)
+INTEL_NPU_NPUW_SIMPLE_OPT(NPUW_ATTN_HFA_BIG_TILE, std::size_t, 1, ov::intel_npu::npuw::partitioning, attn_hfa_big_tile, "NPUW_ATTN_HFA_BIG_TILE", ROOT, HIDDEN, UNCACHED, ALL)
 INTEL_NPU_NPUW_SIMPLE_OPT(NPUW_DCOFF_TYPE, std::string, "", ov::intel_npu::npuw::partitioning, dcoff_type, "NPUW_DCOFF_TYPE", ROOT, EXPOSED, CACHED, ALL)
 INTEL_NPU_NPUW_SIMPLE_OPT(NPUW_DCOFF_SCALE, bool, false, ov::intel_npu::npuw::partitioning, dcoff_with_scale, "NPUW_DCOFF_SCALE", ROOT, EXPOSED, CACHED, ALL)
 INTEL_NPU_NPUW_SIMPLE_OPT(NPUW_FUNCALL_FOR_ALL, bool, false, ov::intel_npu::npuw::partitioning, funcall_for_all, "NPUW_FUNCALL_FOR_ALL", ROOT, EXPOSED, CACHED, ALL)

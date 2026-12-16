@@ -646,9 +646,16 @@ static std::shared_ptr<ov::Model> create_hfa_tile_model(const ov::Shape& q_shape
                                                         bool v_transposed = true,
                                                         const ov::element::Type& output_dtype = ov::element::f16,
                                                         const KVDequantSpec& dequant = {},
-                                                        std::size_t num_lanes = 1) {
+                                                        std::size_t num_lanes = 1,
+                                                        std::size_t num_kv_parts = 1,
+                                                        std::size_t k_seq_dim = 2) {
     // Only past (stored) KV is compressed; the final tile receives the freshly computed present KV.
     NPUW_ASSERT(!(is_final_tile && (dequant.key || dequant.value)) && "The final HFA tile has no dequantization");
+    OPENVINO_ASSERT(num_kv_parts >= 1 && tile_size > 0 &&
+                        num_kv_parts <= static_cast<std::size_t>(std::numeric_limits<int64_t>::max() / tile_size),
+                    "HFA: invalid big tile size");
+    OPENVINO_ASSERT(num_kv_parts == 1 || (!is_final_tile && !dequant.key && !dequant.value),
+                    "HFA: KV parts are supported only for uncompressed past tiles");
     LOG_DEBUG("Creating HFA " << (is_final_tile ? "FINAL " : "") << "tile model with tile_size=" << tile_size
                               << ", kv_num_heads=" << kv_num_heads << ", state_dtype=" << state_dtype
                               << ", kv_tile_dtype=" << kv_tile_dtype << ", mask_dtype=" << mask_dtype
@@ -677,12 +684,41 @@ static std::shared_ptr<ov::Model> create_hfa_tile_model(const ov::Shape& q_shape
                                          kv_num_heads,
                                          v_transposed);
 
+    ov::ParameterVector kv_part_params;
+    std::shared_ptr<ov::Node> k_tile = inputs.k_tile;
+    std::shared_ptr<ov::Node> v_tile = inputs.v_tile;
+    if (num_kv_parts > 1) {
+        ov::OutputVector keys{inputs.k_tile}, values{inputs.v_tile};
+        auto make_part = [&](const std::shared_ptr<ov::op::v0::Parameter>& like, HFATileInputId id, std::size_t part) {
+            auto param = std::make_shared<ov::op::v0::Parameter>(like->get_element_type(), like->get_shape());
+            const auto name = hfa_kv_part_input_name(id, part);
+            param->set_friendly_name(name);
+            param->output(0).get_tensor().set_names({name});
+            kv_part_params.push_back(param);
+            return param;
+        };
+        for (std::size_t part = 1; part < num_kv_parts; ++part) {
+            keys.push_back(make_part(inputs.k_tile, HFATileInputId::K_TILE, part));
+            values.push_back(make_part(inputs.v_tile, HFATileInputId::V_TILE, part));
+        }
+        k_tile = std::make_shared<ov::op::v0::Concat>(keys, k_seq_dim);
+        v_tile = std::make_shared<ov::op::v0::Concat>(values, v_transposed ? 3 : 2);
+        tile_size *= static_cast<int64_t>(num_kv_parts);
+        auto mask_shape = inputs.mask_tile->get_shape();
+        mask_shape[3] = static_cast<std::size_t>(tile_size);
+        inputs.mask_tile->set_partial_shape(mask_shape);
+    }
+
     // Convert all inputs to f32.
     // For the fused operation only the final tile uses a mask, regular tiles skip mask for performance if
     // enable_mask_skipping is true (depending on the model mask type).
     // For the non-fused operation all tiles require mask
     const bool use_mask = is_final_tile || !fused_flash_attention || !enable_mask_skipping;
     auto f32_nodes = convert_inputs_to_f32(inputs, mask_dtype, compute_dtype, use_mask);
+    if (num_kv_parts > 1) {
+        f32_nodes.k_tile_f32 = std::make_shared<ov::op::v0::Convert>(k_tile, compute_dtype);
+        f32_nodes.v_tile_f32 = std::make_shared<ov::op::v0::Convert>(v_tile, compute_dtype);
+    }
 
     // NPUW_ATTN_HFA_LANES (EXPERIMENTAL): the past tiles were split over num_lanes independent states.
     // The final tile merges them (log-sum-exp) before its own update:
@@ -887,6 +923,7 @@ static std::shared_ptr<ov::Model> create_hfa_tile_model(const ov::Shape& q_shape
     // final tile model. They are found by name.
     model_params.insert(model_params.end(), quant_params.begin(), quant_params.end());
     model_params.insert(model_params.end(), lane_params.begin(), lane_params.end());
+    model_params.insert(model_params.end(), kv_part_params.begin(), kv_part_params.end());
 
     // Create and return model
     return std::make_shared<ov::Model>(model_results, model_params, model_name);
@@ -1134,8 +1171,8 @@ static void build_tile_param_mapping(HostFlashAttention& hfa, const std::shared_
             hfa._tile_param_index_map[HFATileInputId::Q] = i;
         } else if (name == hfa_tile_input_id_to_string(HFATileInputId::MASK_TILE)) {
             hfa._tile_param_index_map[HFATileInputId::MASK_TILE] = i;
-        } else if (name.find("_LANE") != std::string::npos) {
-            // NPUW_ATTN_HFA_LANES state inputs of the final tile model, found by name at runtime
+        } else if (name.find("_LANE") != std::string::npos || name.find("_PART") != std::string::npos) {
+            // Extra lane state and KV part inputs are found by name.
         } else {
             LOG_WARN("Unknown tile model input name: " << name);
         }
@@ -1281,7 +1318,8 @@ static int64_t analyze_past_tiling(const std::shared_ptr<ov::Node>& concat_node,
 std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr<ov::Model>& model,
                                                            bool fused_flash_attention,
                                                            bool enable_mask_skipping,
-                                                           std::size_t num_lanes) {
+                                                           std::size_t num_lanes,
+                                                           std::size_t big_tile_factor) {
     LOG_INFO("Attempting to create HostFlashAttention"
              << (fused_flash_attention ? " with fused flash attention node" : ""));
     LOG_BLOCK();
@@ -1544,6 +1582,35 @@ std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr
         return std::nullopt;
     }
 
+    std::shared_ptr<ov::Model> big_tile_model;
+    if (big_tile_factor > 1) {
+        const auto n_past_inputs = k_concat->get_input_size() - 1;
+        if (n_past_inputs >= 1 && past_tile_size == query_size && !kv_quantized) {
+            big_tile_model = create_hfa_tile_model(q_shape_static,
+                                                   state_dtype,
+                                                   block_kv_dtype,
+                                                   q_dtype,
+                                                   mask_dtype,
+                                                   past_tile_size,
+                                                   kv_num_heads,
+                                                   false,
+                                                   fused_flash_attention,
+                                                   local_enable_mask_skipping,
+                                                   v_transposed,
+                                                   ov::element::f16,
+                                                   {},
+                                                   1,
+                                                   big_tile_factor,
+                                                   k_seq_dim);
+            LOG_INFO("HFA big past tile: factor=" << big_tile_factor
+                                                  << ", tile_size=" << big_tile_factor * past_tile_size);
+        } else {
+            LOG_INFO("HFA big past tile: skipping factor=" << big_tile_factor
+                                                           << " (requires past KV, a full query-sized past tile and "
+                                                              "uncompressed KV)");
+        }
+    }
+
     std::shared_ptr<ov::Model> masked_tile_model;
     if (fused_flash_attention && local_enable_mask_skipping) {
         // Same as the regular tile model, with the mask input. The dequantization inputs of an int8
@@ -1588,6 +1655,8 @@ std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr
     HostFlashAttention hfa;
     hfa._tile_model = tile_model;
     hfa._masked_tile_model = masked_tile_model;
+    hfa._big_tile_model = big_tile_model;
+    hfa._big_tile_factor = big_tile_model ? big_tile_factor : 1;
     hfa._final_tile_model = final_tile_model;
     hfa._query_size = query_size;  // Query length for PREFILL/GENERATE logic and context_length
     hfa._context_size = context_size;
@@ -1641,6 +1710,25 @@ HostFlashAttention::HostFlashAttention(const function::HostFlashAttention& func_
     // Store the tile models for later compilation
     _tile_model_to_compile = func_hfa._tile_model;
     _masked_tile_model_to_compile = func_hfa._masked_tile_model;
+    _big_tile_model_to_compile = func_hfa._big_tile_model;
+    _big_tile_factor = func_hfa._big_tile_factor;
+    if (_big_tile_model_to_compile) {
+        const auto& inputs = _big_tile_model_to_compile->inputs();
+        for (std::size_t part = 0; part < _big_tile_factor; ++part) {
+            auto find_part = [&](HFATileInputId id) {
+                const auto name =
+                    part == 0 ? std::string(hfa_tile_input_id_to_string(id)) : hfa_kv_part_input_name(id, part);
+                for (std::size_t i = 0; i < inputs.size(); ++i) {
+                    if (inputs[i].get_names().count(name)) {
+                        return i;
+                    }
+                }
+                OPENVINO_THROW("HFA: missing big tile input ", name);
+            };
+            _big_tile_key_inputs.push_back(find_part(HFATileInputId::K_TILE));
+            _big_tile_value_inputs.push_back(find_part(HFATileInputId::V_TILE));
+        }
+    }
     _final_tile_model_to_compile = func_hfa._final_tile_model;
 
     // Copy query size, context size, and K/V sequence dimensions from function HFA
@@ -1756,6 +1844,51 @@ bool HostFlashAttention::is_valid() const {
     const auto& final_outputs = _compiled_final_tile_model->outputs();
     const auto& tin = _sdpa_attention_info._tile_input_indices;
     const auto& tout = _sdpa_attention_info._tile_output_indices;
+
+    if (_compiled_big_tile_model) {
+        const auto& big_inputs = _compiled_big_tile_model->inputs();
+        const auto& big_outputs = _compiled_big_tile_model->outputs();
+        if (_big_tile_factor <= 1 || _big_tile_key_inputs.size() != _big_tile_factor ||
+            _big_tile_value_inputs.size() != _big_tile_factor || _sdpa_attention_info.quant_input_count() != 0 ||
+            _big_tile_factor > (std::numeric_limits<std::size_t>::max() - tile_inputs.size()) / 2 + 1 ||
+            big_inputs.size() != tile_inputs.size() + 2 * (_big_tile_factor - 1) ||
+            big_outputs.size() != tile_outputs.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < tile_inputs.size(); ++i) {
+            auto shape = tile_inputs[i].get_shape();
+            if (i == tin.mask) {
+                if (shape.size() != 4 || shape[3] == 0 ||
+                    _big_tile_factor > std::numeric_limits<std::size_t>::max() / shape[3]) {
+                    return false;
+                }
+                shape[3] *= _big_tile_factor;
+            }
+            if (big_inputs[i].get_shape() != shape ||
+                big_inputs[i].get_element_type() != tile_inputs[i].get_element_type()) {
+                return false;
+            }
+        }
+        for (std::size_t part = 0; part < _big_tile_factor; ++part) {
+            for (const auto& indices :
+                 {std::pair{&_big_tile_key_inputs, tin.k}, std::pair{&_big_tile_value_inputs, tin.v}}) {
+                const auto idx = (*indices.first)[part];
+                if (idx >= big_inputs.size() || indices.second >= tile_inputs.size() ||
+                    big_inputs[idx].get_partial_shape() != tile_inputs[indices.second].get_partial_shape() ||
+                    big_inputs[idx].get_element_type() != tile_inputs[indices.second].get_element_type()) {
+                    return false;
+                }
+            }
+        }
+        for (std::size_t i = 0; i < tile_outputs.size(); ++i) {
+            if (big_outputs[i].get_partial_shape() != tile_outputs[i].get_partial_shape() ||
+                big_outputs[i].get_element_type() != tile_outputs[i].get_element_type()) {
+                return false;
+            }
+        }
+    } else if (_big_tile_factor != 1 || !_big_tile_key_inputs.empty() || !_big_tile_value_inputs.empty()) {
+        return false;
+    }
 
     // The masked tile model is the regular tile model (which has no mask input) with the mask input
     // inserted in front of the dequantization inputs of an int8 past KV, if any: the runtime feeds those

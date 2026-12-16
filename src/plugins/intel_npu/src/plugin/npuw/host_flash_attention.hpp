@@ -77,6 +77,10 @@ inline std::string hfa_lane_input_name(HFATileInputId id, std::size_t lane) {
     return std::string(hfa_tile_input_id_to_string(id)) + "_LANE" + std::to_string(lane);
 }
 
+inline std::string hfa_kv_part_input_name(HFATileInputId id, std::size_t part) {
+    return std::string(hfa_tile_input_id_to_string(id)) + "_PART" + std::to_string(part);
+}
+
 inline const char* hfa_tile_output_id_to_string(HFATileOutputId id) {
     switch (id) {
     case HFATileOutputId::ACC:
@@ -126,6 +130,8 @@ struct HostFlashAttention {
     // Tiled model for flash attention execution (regular tiles)
     std::shared_ptr<ov::Model> _tile_model;
     std::shared_ptr<ov::Model> _masked_tile_model;
+    std::shared_ptr<ov::Model> _big_tile_model;
+    std::size_t _big_tile_factor = 1;
 
     // Final tiled model for flash attention execution (with division and transpose)
     std::shared_ptr<ov::Model> _final_tile_model;
@@ -207,7 +213,8 @@ struct HostFlashAttention {
     static std::optional<HostFlashAttention> from(const std::shared_ptr<ov::Model>& model,
                                                   bool fused_flash_attention = true,
                                                   bool enable_mask_skipping = false,
-                                                  std::size_t num_lanes = 1);
+                                                  std::size_t num_lanes = 1,
+                                                  std::size_t big_tile_factor = 1);
 };
 
 }  // namespace function
@@ -291,11 +298,16 @@ struct HostFlashAttention {
     // Models to compile (will be cleared after compilation)
     std::shared_ptr<ov::Model> _tile_model_to_compile;
     std::shared_ptr<ov::Model> _masked_tile_model_to_compile;
+    std::shared_ptr<ov::Model> _big_tile_model_to_compile;
     std::shared_ptr<ov::Model> _final_tile_model_to_compile;
 
     // Compiled tile model for NPU execution (regular tiles)
     ov::SoPtr<ov::ICompiledModel> _compiled_tile_model;
     ov::SoPtr<ov::ICompiledModel> _compiled_masked_tile_model;
+    ov::SoPtr<ov::ICompiledModel> _compiled_big_tile_model;
+    std::size_t _big_tile_factor = 1;
+    std::vector<std::size_t> _big_tile_key_inputs;
+    std::vector<std::size_t> _big_tile_value_inputs;
 
     // Compiled FINAL tile model for NPU execution (with division and transpose)
     ov::SoPtr<ov::ICompiledModel> _compiled_final_tile_model;
@@ -325,6 +337,11 @@ struct HostFlashAttention {
     void set_compiled_masked_tile_model(ov::SoPtr<ov::ICompiledModel> compiled_model) {
         _compiled_masked_tile_model = std::move(compiled_model);
         _masked_tile_model_to_compile.reset();
+    }
+
+    void set_compiled_big_tile_model(ov::SoPtr<ov::ICompiledModel> compiled_model) {
+        _compiled_big_tile_model = std::move(compiled_model);
+        _big_tile_model_to_compile.reset();
     }
 
     // Set the compiled FINAL tile model and clear the model to compile
