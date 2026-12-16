@@ -88,6 +88,10 @@ bool ov::npuw::JustInferRequest::attention_no_copy() const {
     return m_npuw_model->attention_no_copy();
 }
 
+bool ov::npuw::JustInferRequest::hfa_async_tiles() const {
+    return m_npuw_model->m_cfg.get<::intel_npu::NPUW_ATTN_HFA_ASYNC_TILES>();
+}
+
 const ov::SoPtr<ov::ICompiledModel>& ov::npuw::JustInferRequest::compiled_submodel(size_t idx) const {
     return m_npuw_model->m_compiled_submodels.at(idx).compiled_model;
 }

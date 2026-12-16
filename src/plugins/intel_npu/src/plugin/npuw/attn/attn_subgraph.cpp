@@ -50,6 +50,9 @@ struct HFARequestSet {
 
     std::array<ov::SoPtr<ov::IAsyncInferRequest>, COUNT> infer_requests{};
     std::array<ov::SoPtr<ov::IAsyncInferRequest>, COUNT> pipeline_requests{};
+    // NPUW_ATTN_HFA_ASYNC_TILES: one regular tile request per past tile position, so that all past tiles
+    // can be in flight together. Created on first use.
+    std::vector<ov::SoPtr<ov::IAsyncInferRequest>> async_regular_pool;
 };
 
 struct RuntimeState {
@@ -62,6 +65,7 @@ struct RuntimeState {
     std::optional<runtime::host_flash_attention::HFARuntimeContext> hfa_runtime_ctx;
     PyramidRequestSet pyramid_requests;
     HFARequestSet hfa_requests;
+    std::optional<bool> hfa_async_tiles;
     ov::SoPtr<ov::IAsyncInferRequest> base_request;
     ov::SoPtr<ov::IAsyncInferRequest> base_pipeline_request;
 };
@@ -346,6 +350,36 @@ void ensure_pyramid_requests(ov::npuw::v1::subgraphs::InferContext& ctx, Runtime
     }
 }
 
+template <typename Model>
+void share_final_tile_inputs(const ov::npuw::compiled::HostFlashAttention& hfa,
+                             const Model& model,
+                             const ov::SoPtr<ov::IAsyncInferRequest>& final_request,
+                             const ov::SoPtr<ov::IAsyncInferRequest>& tile_request) {
+    // The regular and the final tile models share the same leading input layout by construction
+    // (see build_tile_param_mapping) - the final tile model may only have extra trailing inputs.
+    // The dequantization inputs of an int8-compressed KV cache are appended to the regular and the masked
+    // tile models only. They are fed per tile in process_tile and have no counterpart in the final tile model.
+    const size_t quant_input_count = hfa._sdpa_attention_info.quant_input_count();
+    OPENVINO_ASSERT(model->inputs().size() >= quant_input_count,
+                    "HFA: tile model has fewer inputs than dequantization inputs");
+    const size_t num_inputs = model->inputs().size() - quant_input_count;
+    OPENVINO_ASSERT(hfa._compiled_final_tile_model->inputs().size() >= num_inputs,
+                    "HFA: final tile model must expose at least the regular tile model's inputs");
+    for (size_t input_idx = 0; input_idx < num_inputs; ++input_idx) {
+        const auto tile_input = model->inputs()[input_idx];
+        const auto final_tile_input = hfa._compiled_final_tile_model->inputs()[input_idx];
+
+        // Regular tile KV inputs (f16) differ from final tile KV inputs (f32), and may also
+        // differ in shape whenever past_tile_size < final_tile_size (SWA short-past case).
+        // Skip sharing on mismatch; those ports are set per-tile in process_tile instead.
+        if (tile_input.get_element_type() != final_tile_input.get_element_type() ||
+            tile_input.get_partial_shape() != final_tile_input.get_partial_shape()) {
+            continue;
+        }
+        tile_request->set_tensor(tile_input, final_request->get_tensor(final_tile_input));
+    }
+}
+
 void ensure_hfa_requests(ov::npuw::v1::subgraphs::InferContext& ctx, RuntimeState& state) {
     if (state.hfa_requests.infer_requests[HFARequestSet::REGULAR_TILE]) {
         return;
@@ -373,38 +407,10 @@ void ensure_hfa_requests(ov::npuw::v1::subgraphs::InferContext& ctx, RuntimeStat
         auto& tile_request = state.hfa_requests.infer_requests[idx];
         auto& pipeline_request = state.hfa_requests.pipeline_requests[idx];
         tile_request = model->create_infer_request();
+        share_final_tile_inputs(*hfa, model, state.base_request, tile_request);
         if (is_piped) {
             pipeline_request = model->create_infer_request();
-        }
-        // The regular and the final tile models share the same leading input layout by construction
-        // (see build_tile_param_mapping) - the final tile model may only have extra trailing inputs.
-        // The dequantization inputs of an int8-compressed KV cache are appended to the regular and the masked
-        // tile models only. They are fed per tile in process_tile and have no counterpart in the final tile model.
-        const size_t quant_input_count = hfa->_sdpa_attention_info.quant_input_count();
-        OPENVINO_ASSERT(model->inputs().size() >= quant_input_count,
-                        "HFA: tile model has fewer inputs than dequantization inputs");
-        const size_t num_inputs = model->inputs().size() - quant_input_count;
-        OPENVINO_ASSERT(hfa->_compiled_final_tile_model->inputs().size() >= num_inputs,
-                        "HFA: final tile model must expose at least the regular tile model's inputs");
-        for (size_t input_idx = 0; input_idx < num_inputs; ++input_idx) {
-            const auto tile_input = model->inputs()[input_idx];
-            const auto final_tile_input = hfa->_compiled_final_tile_model->inputs()[input_idx];
-
-            // Regular tile KV inputs (f16) differ from final tile KV inputs (f32), and may also
-            // differ in shape whenever past_tile_size < final_tile_size (SWA short-past case).
-            // Skip sharing on mismatch; those ports are set per-tile in process_tile instead.
-            if (tile_input.get_element_type() != final_tile_input.get_element_type() ||
-                tile_input.get_partial_shape() != final_tile_input.get_partial_shape()) {
-                continue;
-            }
-
-            auto main_tensor = state.base_request->get_tensor(final_tile_input);
-            tile_request->set_tensor(tile_input, main_tensor);
-
-            if (is_piped) {
-                auto pipeline_tensor = state.base_pipeline_request->get_tensor(final_tile_input);
-                pipeline_request->set_tensor(tile_input, pipeline_tensor);
-            }
+            share_final_tile_inputs(*hfa, model, state.base_pipeline_request, pipeline_request);
         }
     };
     create_tile_requests(hfa->_compiled_tile_model, HFARequestSet::REGULAR_TILE);
@@ -1127,6 +1133,31 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                         bind_tile_state(regular_tile_request, hfa_desc->_compiled_tile_model);
                         bind_tile_state(state.hfa_requests.infer_requests[HFARequestSet::MASKED_TILE],
                                         hfa_desc->_compiled_masked_tile_model);
+
+                        // NPUW_ATTN_HFA_ASYNC_TILES: submit all past tiles without a host wait between them and
+                        // wait for all of them before the final tile. All past tiles update the same state in
+                        // place. The online-softmax update gives the same result in any order, so this is correct
+                        // only if the device runs the inferences one at a time (EXPERIMENTAL).
+                        if (!state.hfa_async_tiles.has_value()) {
+                            state.hfa_async_tiles = get_request(ctx).hfa_async_tiles();
+                        }
+                        const bool async_tiles = state.hfa_async_tiles.value();
+                        std::vector<ov::SoPtr<ov::IAsyncInferRequest>> in_flight;
+                        std::size_t next_pool_idx = 0;
+                        auto acquire_async_tile_request = [&]() -> ov::SoPtr<ov::IAsyncInferRequest>& {
+                            auto& pool = state.hfa_requests.async_regular_pool;
+                            if (next_pool_idx == pool.size()) {
+                                auto tile_request = hfa_desc->_compiled_tile_model->create_infer_request();
+                                share_final_tile_inputs(*hfa_desc,
+                                                        hfa_desc->_compiled_tile_model,
+                                                        final_tile_request,
+                                                        tile_request);
+                                pool.push_back(tile_request);
+                            }
+                            auto& tile_request = pool[next_pool_idx++];
+                            bind_tile_state(tile_request, hfa_desc->_compiled_tile_model);
+                            return tile_request;
+                        };
                         final_tile_request->set_tensor(hfa_desc->_compiled_final_tile_model->inputs()[tile_in.q],
                                                        query_tensor);
                         final_tile_request->set_tensor(hfa_desc->_compiled_final_tile_model->inputs()[tile_in.acc],
@@ -1364,6 +1395,9 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                     state.hfa_runtime_ctx->prepare_next_state_buffers();
                                 }
                                 request->wait();
+                            } else if (async_tiles) {
+                                request->start_async();
+                                in_flight.push_back(request);
                             } else {
                                 request->infer();
                             }
@@ -1418,8 +1452,9 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                                         mask_tile_offset + past_tile_size > history &&
                                                         hfa_desc->_compiled_masked_tile_model;
                                     auto& tile_request =
-                                        masked ? state.hfa_requests.infer_requests[HFARequestSet::MASKED_TILE]
-                                               : regular_tile_request;
+                                        masked        ? state.hfa_requests.infer_requests[HFARequestSet::MASKED_TILE]
+                                        : async_tiles ? acquire_async_tile_request()
+                                                      : regular_tile_request;
                                     const auto& tile_model =
                                         masked ? hfa_desc->_compiled_masked_tile_model : hfa_desc->_compiled_tile_model;
                                     process_tile(tile_request,
@@ -1440,6 +1475,9 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                         }
                         NPUW_ASSERT(remaining_full_tiles == 0 &&
                                     "HFA: All past KV blocks should together contain exactly past_full_tiles tiles");
+                        for (auto& request : in_flight) {
+                            request->wait();
+                        }
 
                         if (final_tile_size > 0) {
                             const int64_t present_seq_length =
