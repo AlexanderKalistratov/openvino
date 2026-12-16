@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "openvino/core/except.hpp"
@@ -68,6 +69,12 @@ inline const char* hfa_tile_input_id_to_string(HFATileInputId id) {
     default:
         return "UNKNOWN";
     }
+}
+
+// NPUW_ATTN_HFA_LANES (EXPERIMENTAL): the final tile model gets the states of the extra lanes 1..N-1 as
+// trailing inputs, named "<PAST_ACC|PAST_MAX|PAST_D>_LANE<lane>". Lane 0 uses the regular state inputs.
+inline std::string hfa_lane_input_name(HFATileInputId id, std::size_t lane) {
+    return std::string(hfa_tile_input_id_to_string(id)) + "_LANE" + std::to_string(lane);
 }
 
 inline const char* hfa_tile_output_id_to_string(HFATileOutputId id) {
@@ -196,9 +203,11 @@ struct HostFlashAttention {
     // Creates a FlashAttention instance from an SDPA model
     // if fused_flash_attention is true, uses the FlashAttentionTile Op optimized on compiler side
     // if enable_mask_skipping is true, enables mask skipping optimization for regular tile
+    // num_lanes > 1 (NPUW_ATTN_HFA_LANES): the final tile model merges num_lanes partial states
     static std::optional<HostFlashAttention> from(const std::shared_ptr<ov::Model>& model,
                                                   bool fused_flash_attention = true,
-                                                  bool enable_mask_skipping = false);
+                                                  bool enable_mask_skipping = false,
+                                                  std::size_t num_lanes = 1);
 };
 
 }  // namespace function

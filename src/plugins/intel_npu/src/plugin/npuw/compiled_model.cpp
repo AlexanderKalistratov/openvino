@@ -2523,7 +2523,10 @@ bool ov::npuw::CompiledModel::compile_for_success(std::size_t id, const std::vec
             // the per-chunk tile pool does not give, so it is not used.
             const auto& seq_key = ov::intel_npu::run_inferences_sequentially.name();
             std::vector<std::pair<std::string, std::optional<ov::Any>>> saved_seq;
-            if (m_cfg.get<::intel_npu::NPUW_ATTN_HFA_ASYNC_TILES>()) {
+            // NPUW_ATTN_HFA_LANES > 1: a lane waits for its own previous tile on the host, and tiles of
+            // different lanes are independent, so no device order is needed.
+            if (m_cfg.get<::intel_npu::NPUW_ATTN_HFA_ASYNC_TILES>() &&
+                m_cfg.get<::intel_npu::NPUW_ATTN_HFA_LANES>() <= 1) {
                 for (const auto& device : devices) {
                     if (!ov::npuw::util::starts_with(device, "NPU")) {
                         continue;

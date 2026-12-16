@@ -645,7 +645,8 @@ static std::shared_ptr<ov::Model> create_hfa_tile_model(const ov::Shape& q_shape
                                                         bool enable_mask_skipping = false,
                                                         bool v_transposed = true,
                                                         const ov::element::Type& output_dtype = ov::element::f16,
-                                                        const KVDequantSpec& dequant = {}) {
+                                                        const KVDequantSpec& dequant = {},
+                                                        std::size_t num_lanes = 1) {
     // Only past (stored) KV is compressed; the final tile receives the freshly computed present KV.
     NPUW_ASSERT(!(is_final_tile && (dequant.key || dequant.value)) && "The final HFA tile has no dequantization");
     LOG_DEBUG("Creating HFA " << (is_final_tile ? "FINAL " : "") << "tile model with tile_size=" << tile_size
@@ -682,6 +683,51 @@ static std::shared_ptr<ov::Model> create_hfa_tile_model(const ov::Shape& q_shape
     // For the non-fused operation all tiles require mask
     const bool use_mask = is_final_tile || !fused_flash_attention || !enable_mask_skipping;
     auto f32_nodes = convert_inputs_to_f32(inputs, mask_dtype, compute_dtype, use_mask);
+
+    // NPUW_ATTN_HFA_LANES (EXPERIMENTAL): the past tiles were split over num_lanes independent states.
+    // The final tile merges them (log-sum-exp) before its own update:
+    //   m = max_j m_j,  w_j = exp(m_j - m),  acc = sum_j acc_j * w_j,  d = sum_j d_j * w_j
+    // A lane with no tiles keeps the initial state (acc = 0, d = 0, m = lowest), so its weight is 0.
+    ov::ParameterVector lane_params;
+    if (is_final_tile && num_lanes > 1) {
+        std::vector<ov::Output<ov::Node>> lane_acc{f32_nodes.past_acc_f32}, lane_max{f32_nodes.past_max_f32},
+            lane_d{f32_nodes.past_d_f32};
+        auto make_lane_input = [&](const std::shared_ptr<ov::op::v0::Parameter>& like,
+                                   HFATileInputId id,
+                                   std::size_t lane) -> ov::Output<ov::Node> {
+            auto param = std::make_shared<ov::op::v0::Parameter>(like->get_element_type(), like->get_shape());
+            const auto name = hfa_lane_input_name(id, lane);
+            param->set_friendly_name(name);
+            param->output(0).get_tensor().set_names({name});
+            lane_params.push_back(param);
+            return std::make_shared<ov::op::v0::Convert>(param, compute_dtype)->output(0);
+        };
+        for (std::size_t lane = 1; lane < num_lanes; ++lane) {
+            lane_acc.push_back(make_lane_input(inputs.past_acc, HFATileInputId::PAST_ACC, lane));
+            lane_max.push_back(make_lane_input(inputs.past_max, HFATileInputId::PAST_MAX, lane));
+            lane_d.push_back(make_lane_input(inputs.past_d, HFATileInputId::PAST_D, lane));
+        }
+        ov::Output<ov::Node> merged_max = lane_max[0];
+        for (std::size_t lane = 1; lane < num_lanes; ++lane) {
+            merged_max = std::make_shared<ov::op::v1::Maximum>(merged_max, lane_max[lane]);
+        }
+        ov::Output<ov::Node> merged_acc, merged_d;
+        for (std::size_t lane = 0; lane < num_lanes; ++lane) {
+            auto weight =
+                std::make_shared<ov::op::v0::Exp>(std::make_shared<ov::op::v1::Subtract>(lane_max[lane], merged_max));
+            auto acc = std::make_shared<ov::op::v1::Multiply>(lane_acc[lane], weight);
+            auto d = std::make_shared<ov::op::v1::Multiply>(lane_d[lane], weight);
+            merged_acc = lane == 0 ? acc->output(0) : std::make_shared<ov::op::v1::Add>(merged_acc, acc)->output(0);
+            merged_d = lane == 0 ? d->output(0) : std::make_shared<ov::op::v1::Add>(merged_d, d)->output(0);
+        }
+        merged_acc.get_node_shared_ptr()->set_friendly_name("hfa_lanes_merged_acc");
+        merged_max.get_node_shared_ptr()->set_friendly_name("hfa_lanes_merged_max");
+        merged_d.get_node_shared_ptr()->set_friendly_name("hfa_lanes_merged_d");
+        f32_nodes.past_acc_f32 = merged_acc.get_node_shared_ptr();
+        f32_nodes.past_max_f32 = merged_max.get_node_shared_ptr();
+        f32_nodes.past_d_f32 = merged_d.get_node_shared_ptr();
+        LOG_INFO("HFA final tile merges " << num_lanes << " lane states");
+    }
 
     // Dequantization of an int8-compressed past KV tile: a separate subgraph in front of the attention
     // computation, so the attention (including the FlashAttentionTile op) keeps getting the f32 K and V
@@ -840,6 +886,7 @@ static std::shared_ptr<ov::Model> create_hfa_tile_model(const ov::Shape& q_shape
     // The dequantization inputs come last: the leading inputs have to stay in the same order as in the
     // final tile model. They are found by name.
     model_params.insert(model_params.end(), quant_params.begin(), quant_params.end());
+    model_params.insert(model_params.end(), lane_params.begin(), lane_params.end());
 
     // Create and return model
     return std::make_shared<ov::Model>(model_results, model_params, model_name);
@@ -1087,6 +1134,8 @@ static void build_tile_param_mapping(HostFlashAttention& hfa, const std::shared_
             hfa._tile_param_index_map[HFATileInputId::Q] = i;
         } else if (name == hfa_tile_input_id_to_string(HFATileInputId::MASK_TILE)) {
             hfa._tile_param_index_map[HFATileInputId::MASK_TILE] = i;
+        } else if (name.find("_LANE") != std::string::npos) {
+            // NPUW_ATTN_HFA_LANES state inputs of the final tile model, found by name at runtime
         } else {
             LOG_WARN("Unknown tile model input name: " << name);
         }
@@ -1231,7 +1280,8 @@ static int64_t analyze_past_tiling(const std::shared_ptr<ov::Node>& concat_node,
 
 std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr<ov::Model>& model,
                                                            bool fused_flash_attention,
-                                                           bool enable_mask_skipping) {
+                                                           bool enable_mask_skipping,
+                                                           std::size_t num_lanes) {
     LOG_INFO("Attempting to create HostFlashAttention"
              << (fused_flash_attention ? " with fused flash attention node" : ""));
     LOG_BLOCK();
@@ -1524,7 +1574,9 @@ std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr
                                                   fused_flash_attention,
                                                   local_enable_mask_skipping,
                                                   v_transposed,
-                                                  output_dtype);
+                                                  output_dtype,
+                                                  {},
+                                                  std::max<std::size_t>(num_lanes, 1));
     if (!final_tile_model) {
         LOG_WARN("Failed to create HFA final tile model");
         return std::nullopt;

@@ -53,6 +53,21 @@ struct HFARequestSet {
     // NPUW_ATTN_HFA_ASYNC_TILES: one regular tile request per past tile position, so that all past tiles
     // can be in flight together. Created on first use.
     std::vector<ov::SoPtr<ov::IAsyncInferRequest>> async_regular_pool;
+
+    // NPUW_ATTN_HFA_LANES (EXPERIMENTAL): past tile i goes to lane i % lanes.size(). Every lane has its
+    // own request and state, so only the tiles of one lane depend on each other. The final tile model
+    // merges the lane states.
+    struct Lane {
+        ov::SoPtr<ov::IAsyncInferRequest> request;
+        ov::SoPtr<ov::ITensor> acc, max, sum;
+        ov::SoPtr<ov::IAsyncInferRequest> in_flight;  // the last submitted tile of this lane (not waited yet)
+        bool reads_init = false;                      // the state inputs of `request` are bound to init_*
+        std::array<std::size_t, 3> final_inputs{};    // acc / max / d inputs of the final tile model
+    };
+    std::vector<Lane> lanes;
+    // Initial (cleared) state: the first tile of a lane reads it, no tile writes it.
+    ov::SoPtr<ov::ITensor> init_acc, init_max, init_sum;
+    bool lanes_checked = false;
 };
 
 struct RuntimeState {
@@ -378,6 +393,76 @@ void share_final_tile_inputs(const ov::npuw::compiled::HostFlashAttention& hfa,
         }
         tile_request->set_tensor(tile_input, final_request->get_tensor(final_tile_input));
     }
+}
+
+// NPUW_ATTN_HFA_LANES: the number of lanes is the number of lane state inputs of the final tile model + 1.
+void ensure_hfa_lanes(ov::npuw::v1::subgraphs::InferContext& ctx,
+                      RuntimeState& state,
+                      const ov::npuw::compiled::HostFlashAttention& hfa) {
+    auto& set = state.hfa_requests;
+    if (set.lanes_checked) {
+        return;
+    }
+    set.lanes_checked = true;
+
+    const auto& final_model = hfa._compiled_final_tile_model;
+    auto find_input = [&](const std::string& name) -> std::optional<std::size_t> {
+        const auto& inputs = final_model->inputs();
+        for (std::size_t i = 0; i < inputs.size(); ++i) {
+            if (inputs[i].get_names().count(name) != 0) {
+                return i;
+            }
+        }
+        return std::nullopt;
+    };
+    const auto& tile_in = hfa._sdpa_attention_info._tile_input_indices;
+    std::vector<std::array<std::size_t, 3>> final_inputs{{tile_in.acc, tile_in.max, tile_in.d}};
+    for (std::size_t lane = 1;; ++lane) {
+        auto acc = find_input(hfa_lane_input_name(HFATileInputId::PAST_ACC, lane));
+        auto max = find_input(hfa_lane_input_name(HFATileInputId::PAST_MAX, lane));
+        auto sum = find_input(hfa_lane_input_name(HFATileInputId::PAST_D, lane));
+        if (!acc || !max || !sum) {
+            break;
+        }
+        final_inputs.push_back({*acc, *max, *sum});
+    }
+    if (final_inputs.size() < 2) {
+        return;
+    }
+
+    auto& request = get_request(ctx);
+    const auto& device = request.subgraph_device(ctx.real_subgraph_idx);
+    const auto& tile_model = hfa._compiled_tile_model;
+    auto alloc_like = [&](std::size_t input_idx) {
+        const auto& port = tile_model->inputs()[input_idx];
+        return request.allocate_mem(port.get_element_type(), port.get_shape(), device);
+    };
+    set.init_acc = alloc_like(tile_in.acc);
+    set.init_max = alloc_like(tile_in.max);
+    set.init_sum = alloc_like(tile_in.d);
+    runtime::host_flash_attention::HFARuntimeContext::initialize_state_tensors(set.init_acc,
+                                                                               set.init_max,
+                                                                               set.init_sum);
+
+    const auto& tile_out = hfa._sdpa_attention_info._tile_output_indices;
+    for (const auto& lane_final_inputs : final_inputs) {
+        HFARequestSet::Lane lane;
+        lane.acc = alloc_like(tile_in.acc);
+        lane.max = alloc_like(tile_in.max);
+        lane.sum = alloc_like(tile_in.d);
+        lane.final_inputs = lane_final_inputs;
+        lane.request = tile_model->create_infer_request();
+        share_final_tile_inputs(hfa, tile_model, set.infer_requests[HFARequestSet::FINAL_TILE], lane.request);
+        lane.request->set_tensor(tile_model->outputs()[tile_out.acc], lane.acc);
+        lane.request->set_tensor(tile_model->outputs()[tile_out.max], lane.max);
+        lane.request->set_tensor(tile_model->outputs()[tile_out.d], lane.sum);
+        lane.request->set_tensor(tile_model->inputs()[tile_in.acc], set.init_acc);
+        lane.request->set_tensor(tile_model->inputs()[tile_in.max], set.init_max);
+        lane.request->set_tensor(tile_model->inputs()[tile_in.d], set.init_sum);
+        lane.reads_init = true;
+        set.lanes.push_back(std::move(lane));
+    }
+    LOG_INFO("HFA lanes: " << set.lanes.size() << " lanes, the final tile merges the lane states");
 }
 
 void ensure_hfa_requests(ov::npuw::v1::subgraphs::InferContext& ctx, RuntimeState& state) {
@@ -1141,7 +1226,13 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                         if (!state.hfa_async_tiles.has_value()) {
                             state.hfa_async_tiles = get_request(ctx).hfa_async_tiles();
                         }
-                        const bool async_tiles = state.hfa_async_tiles.value();
+                        ensure_hfa_lanes(ctx, state, *hfa_desc);
+                        auto& lanes = state.hfa_requests.lanes;
+                        const bool lane_mode = !lanes.empty();
+                        std::vector<bool> lane_used(lanes.size(), false);
+                        std::vector<bool> lane_q_bound(lanes.size(), false);
+                        std::size_t lane_tile_idx = 0;
+                        const bool async_tiles = state.hfa_async_tiles.value() || lane_mode;
                         std::vector<ov::SoPtr<ov::IAsyncInferRequest>> in_flight;
                         std::size_t next_pool_idx = 0;
                         auto acquire_async_tile_request = [&]() -> ov::SoPtr<ov::IAsyncInferRequest>& {
@@ -1391,13 +1482,15 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
 
                             if (async) {
                                 request->start_async();
-                                if (state.hfa_runtime_ctx && state.hfa_runtime_ctx->has_state_buffers()) {
+                                if (!lane_mode && state.hfa_runtime_ctx && state.hfa_runtime_ctx->has_state_buffers()) {
                                     state.hfa_runtime_ctx->prepare_next_state_buffers();
                                 }
                                 request->wait();
                             } else if (async_tiles) {
                                 request->start_async();
-                                in_flight.push_back(request);
+                                if (!lane_mode) {
+                                    in_flight.push_back(request);
+                                }
                             } else {
                                 request->infer();
                             }
@@ -1451,7 +1544,7 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                     const bool masked = classify_history &&
                                                         mask_tile_offset + past_tile_size > history &&
                                                         hfa_desc->_compiled_masked_tile_model;
-                                    if (masked && async_tiles) {
+                                    if (masked && async_tiles && !lane_mode) {
                                         // The masked tile model has its own command queue, so the device
                                         // does not order it against the regular tiles in flight.
                                         for (auto& request : in_flight) {
@@ -1459,12 +1552,55 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                         }
                                         in_flight.clear();
                                     }
-                                    auto& tile_request =
-                                        masked        ? state.hfa_requests.infer_requests[HFARequestSet::MASKED_TILE]
-                                        : async_tiles ? acquire_async_tile_request()
-                                                      : regular_tile_request;
                                     const auto& tile_model =
                                         masked ? hfa_desc->_compiled_masked_tile_model : hfa_desc->_compiled_tile_model;
+                                    HFARequestSet::Lane* lane = nullptr;
+                                    std::size_t lane_idx = 0;
+                                    bool lane_first_tile = false;
+                                    if (lane_mode) {
+                                        lane_idx = lane_tile_idx++ % lanes.size();
+                                        lane = &lanes[lane_idx];
+                                        lane_first_tile = !lane_used[lane_idx];
+                                        lane_used[lane_idx] = true;
+                                        // Only the previous tile of the same lane updates this state
+                                        if (lane->in_flight) {
+                                            lane->in_flight->wait();
+                                            lane->in_flight = {};
+                                        }
+                                    }
+                                    auto& tile_request =
+                                        lane_mode
+                                            ? (masked ? state.hfa_requests.infer_requests[HFARequestSet::MASKED_TILE]
+                                                      : lane->request)
+                                        : masked      ? state.hfa_requests.infer_requests[HFARequestSet::MASKED_TILE]
+                                        : async_tiles ? acquire_async_tile_request()
+                                                      : regular_tile_request;
+                                    if (lane_mode) {
+                                        const bool rebind = masked || lane_first_tile != lane->reads_init;
+                                        if (rebind) {
+                                            tile_request->set_tensor(
+                                                tile_model->inputs()[tile_in.acc],
+                                                lane_first_tile ? state.hfa_requests.init_acc : lane->acc);
+                                            tile_request->set_tensor(
+                                                tile_model->inputs()[tile_in.max],
+                                                lane_first_tile ? state.hfa_requests.init_max : lane->max);
+                                            tile_request->set_tensor(
+                                                tile_model->inputs()[tile_in.d],
+                                                lane_first_tile ? state.hfa_requests.init_sum : lane->sum);
+                                        }
+                                        if (masked) {
+                                            tile_request->set_tensor(tile_model->outputs()[tile_out.acc], lane->acc);
+                                            tile_request->set_tensor(tile_model->outputs()[tile_out.max], lane->max);
+                                            tile_request->set_tensor(tile_model->outputs()[tile_out.d], lane->sum);
+                                        } else {
+                                            lane->reads_init = lane_first_tile;
+                                        }
+                                        // bind_tile_state() already gives the query to the masked tile request
+                                        if (!masked && !lane_q_bound[lane_idx]) {
+                                            tile_request->set_tensor(tile_model->inputs()[tile_in.q], query_tensor);
+                                            lane_q_bound[lane_idx] = true;
+                                        }
+                                    }
                                     process_tile(tile_request,
                                                  tile_model,
                                                  k_block,
@@ -1476,6 +1612,9 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                                  uses_mask || masked,  // process_with_mask
                                                  false,                // is_final_tile
                                                  &quant_sources);
+                                    if (lane_mode) {
+                                        lane->in_flight = tile_request;
+                                    }
                                 }
                                 mask_tile_offset += past_tile_size;
                                 remaining_full_tiles--;
@@ -1485,6 +1624,23 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                     "HFA: All past KV blocks should together contain exactly past_full_tiles tiles");
                         for (auto& request : in_flight) {
                             request->wait();
+                        }
+                        // NPUW_ATTN_HFA_LANES: the final tile merges all lane states. A lane with no tile gives
+                        // the initial state.
+                        for (std::size_t lane_idx = 0; lane_idx < lanes.size(); ++lane_idx) {
+                            auto& lane = lanes[lane_idx];
+                            if (lane.in_flight) {
+                                lane.in_flight->wait();
+                                lane.in_flight = {};
+                            }
+                            const auto& final_inputs = hfa_desc->_compiled_final_tile_model->inputs();
+                            const bool used = lane_used[lane_idx];
+                            final_tile_request->set_tensor(final_inputs[lane.final_inputs[0]],
+                                                           used ? lane.acc : state.hfa_requests.init_acc);
+                            final_tile_request->set_tensor(final_inputs[lane.final_inputs[1]],
+                                                           used ? lane.max : state.hfa_requests.init_max);
+                            final_tile_request->set_tensor(final_inputs[lane.final_inputs[2]],
+                                                           used ? lane.sum : state.hfa_requests.init_sum);
                         }
 
                         if (final_tile_size > 0) {
