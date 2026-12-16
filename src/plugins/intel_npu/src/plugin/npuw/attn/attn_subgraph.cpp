@@ -1136,8 +1136,8 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
 
                         // NPUW_ATTN_HFA_ASYNC_TILES: submit all past tiles without a host wait between them and
                         // wait for all of them before the final tile. All past tiles update the same state in
-                        // place. The online-softmax update gives the same result in any order, so this is correct
-                        // only if the device runs the inferences one at a time (EXPERIMENTAL).
+                        // place, so the device must run them one at a time: the tile models are compiled with
+                        // NPU_RUN_INFERENCES_SEQUENTIALLY when the driver supports it (EXPERIMENTAL).
                         if (!state.hfa_async_tiles.has_value()) {
                             state.hfa_async_tiles = get_request(ctx).hfa_async_tiles();
                         }
@@ -1451,6 +1451,14 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                     const bool masked = classify_history &&
                                                         mask_tile_offset + past_tile_size > history &&
                                                         hfa_desc->_compiled_masked_tile_model;
+                                    if (masked && async_tiles) {
+                                        // The masked tile model has its own command queue, so the device
+                                        // does not order it against the regular tiles in flight.
+                                        for (auto& request : in_flight) {
+                                            request->wait();
+                                        }
+                                        in_flight.clear();
+                                    }
                                     auto& tile_request =
                                         masked        ? state.hfa_requests.infer_requests[HFARequestSet::MASKED_TILE]
                                         : async_tiles ? acquire_async_tile_request()

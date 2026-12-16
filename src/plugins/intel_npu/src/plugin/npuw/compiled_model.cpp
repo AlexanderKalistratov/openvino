@@ -2516,10 +2516,48 @@ bool ov::npuw::CompiledModel::compile_for_success(std::size_t id, const std::vec
                 LOG_INFO("Enabled using tensor view for device: " << device << " for inputs: " << strided_inputs);
             }
 
+            // NPUW_ATTN_HFA_ASYNC_TILES: the past tiles update one state in place without host waits between
+            // them, so the device must run them one at a time. With command queue extension >= 1.1 (the NPU
+            // plugin lists the property only then), NPU_RUN_INFERENCES_SEQUENTIALLY gives the queue of the
+            // tile model the DEVICE_SYNC option. The older event-chain path needs a fixed request order, which
+            // the per-chunk tile pool does not give, so it is not used.
+            const auto& seq_key = ov::intel_npu::run_inferences_sequentially.name();
+            std::vector<std::pair<std::string, std::optional<ov::Any>>> saved_seq;
+            if (m_cfg.get<::intel_npu::NPUW_ATTN_HFA_ASYNC_TILES>()) {
+                for (const auto& device : devices) {
+                    if (!ov::npuw::util::starts_with(device, "NPU")) {
+                        continue;
+                    }
+                    const auto supported_properties =
+                        get_npuw_plugin()->get_core()->get_property(device, ov::supported_properties);
+                    if (std::find(supported_properties.begin(), supported_properties.end(), seq_key) ==
+                        supported_properties.end()) {
+                        LOG_WARN("HFA async tiles: " << device << " does not support " << seq_key
+                                                     << ", the device order of the past tiles is not guaranteed");
+                        continue;
+                    }
+                    std::lock_guard<std::mutex> lock(m_props_mutex);
+                    auto& dev_cfg = m_meta_devices[device];
+                    auto it = dev_cfg.find(seq_key);
+                    saved_seq.emplace_back(device, it == dev_cfg.end() ? std::nullopt : std::optional(it->second));
+                    dev_cfg[seq_key] = "YES";
+                    LOG_INFO("HFA async tiles: compiling the tile models with " << seq_key << "=YES for " << device);
+                }
+            }
+
             hfa->set_compiled_tile_model(make_wrapped(hfa->_tile_model_to_compile, "/hfa_tile", devices));
             if (hfa->_masked_tile_model_to_compile) {
                 hfa->set_compiled_masked_tile_model(
                     make_wrapped(hfa->_masked_tile_model_to_compile, "/hfa_masked_tile", devices));
+            }
+
+            for (const auto& [device, value] : saved_seq) {
+                std::lock_guard<std::mutex> lock(m_props_mutex);
+                if (value.has_value()) {
+                    m_meta_devices[device][seq_key] = value.value();
+                } else {
+                    m_meta_devices[device].erase(seq_key);
+                }
             }
             hfa->set_compiled_final_tile_model(desc.compiled_model);
             LOG_INFO("Host flash attention compilation complete for Subgraph[" << id << "]");
