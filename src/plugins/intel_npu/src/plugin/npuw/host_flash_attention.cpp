@@ -707,6 +707,7 @@ static std::shared_ptr<ov::Model> create_hfa_tile_model(const ov::Shape& q_shape
         auto mask_shape = inputs.mask_tile->get_shape();
         mask_shape[3] = static_cast<std::size_t>(tile_size);
         inputs.mask_tile->set_partial_shape(mask_shape);
+        inputs.mask_tile->validate_and_infer_types();
     }
 
     // Convert all inputs to f32.
