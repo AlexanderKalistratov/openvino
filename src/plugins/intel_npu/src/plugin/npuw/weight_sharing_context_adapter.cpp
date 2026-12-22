@@ -323,7 +323,7 @@ void ov::npuw::weights::WeightSharingContextAccessor::register_transformed_const
     // huge modification. TO satisfy those mapping requirements, NPUW may introduce
     // a new phase in addition to registerLT() and evaluate() as estimate(),
     // which should pre-evaluate LazyTensors by counting a total size of the contiguous memory
-    // required to accomodate all evaluated tensors for the closure. After that we
+    // required to accommodate all evaluated tensors for the closure. After that we
     // can allocate the aligned staging buffer of this total size, assign `source_id` to it,
     // and use `constant_id` to map to the offset within that staging buffer.
     auto transformed_constant = ov::op::v0::Constant(type, shape, transformation_buffer);
