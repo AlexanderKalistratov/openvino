@@ -1725,11 +1725,14 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
             compiled->m_param_subscribers & compiled->m_submodels_input_to_prev_output;
         meta_stream & compiled->m_dev_list;
         meta_stream & compiled->m_cfg;
+        // NPUW_WEIGHTS_BANK_NONCOHERENT is UNCACHED: a blob compiled with one value is used for requests with the
+        // other one. Resolve it like for a new compilation (property, then environment, then default), not from the
+        // exported config. Keep the exported value: the weightless import uses it to select the weights bank.
+        const auto noncoherent_key = std::string(::intel_npu::NPUW_WEIGHTS_BANK_NONCOHERENT::key());
+        compiled->m_exported_noncoherent = compiled->m_cfg.get<::intel_npu::NPUW_WEIGHTS_BANK_NONCOHERENT>();
+        compiled->m_cfg.remove(noncoherent_key);
         compiled->m_cfg.parseEnvVars();
-        // NPUW_WEIGHTS_BANK_NONCOHERENT is UNCACHED: its value is not part of the blob, so a blob compiled with one
-        // value must honour the one requested for this import. An explicit property wins over the environment.
-        if (const auto it = properties.find(std::string(::intel_npu::NPUW_WEIGHTS_BANK_NONCOHERENT::key()));
-            it != properties.end()) {
+        if (const auto it = properties.find(noncoherent_key); it != properties.end()) {
             compiled->m_cfg.update(any_copy(ov::AnyMap{{it->first, it->second}}));
         }
         meta_stream & compiled->m_non_npuw_props;
@@ -1793,6 +1796,9 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
         auto child_stream = child.reader();
         std::string bank_name;
         child_stream & bank_name;
+        if (is_weightless) {
+            bank_name = compiled->import_bank_name(bank_name);
+        }
         compiled->m_weights_bank = ov::npuw::weights::bank(bank_name, compiled->get_plugin()->get_core(), "");
         if (is_weightless) {
             child.expect_end();
@@ -2101,19 +2107,14 @@ void ov::npuw::CompiledModel::set_weights_bank(std::shared_ptr<ov::npuw::weights
     m_weights_bank = std::move(bank);
 }
 
+std::string ov::npuw::CompiledModel::import_bank_name(const std::string& exported_name) const {
+    return ov::npuw::weights::import_bank_name(exported_name,
+                                               m_exported_noncoherent,
+                                               m_cfg.get<::intel_npu::NPUW_WEIGHTS_BANK_NONCOHERENT>());
+}
+
 void ov::npuw::CompiledModel::finalize_weights_bank() {
     LOG_INFO("Finalizing weights bank...");
-    // A bank is shared by name between models and keeps the first allocation of every weight, so models with
-    // different NPUW_WEIGHTS_BANK_NONCOHERENT values get the first model's policy (a warning is logged here, before
-    // the async work starts)
-    for (std::size_t idx = 0; idx < m_compiled_submodels.size(); ++idx) {
-        const auto& desc = m_compiled_submodels[idx];
-        if ((desc.compiled_model || desc.replaced_by) &&
-            ov::npuw::util::starts_with(submodel_device(desc.replaced_by.value_or(idx)), "NPU")) {
-            m_weights_bank->claim_noncoherent_policy(m_cfg.get<::intel_npu::NPUW_WEIGHTS_BANK_NONCOHERENT>());
-            break;
-        }
-    }
     auto finalize_weights = [&, this]() {
         // Register lazy tensors
         for (std::size_t idx = 0; idx < m_compiled_submodels.size(); ++idx) {

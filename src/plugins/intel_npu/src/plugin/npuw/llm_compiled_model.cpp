@@ -1322,7 +1322,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                  << user_compilation_mode_params.value() << "\".");
     }
     // Generate a random weights bank name unique to this LLMCompiledModel object
-    auto weights_bank_name = ov::npuw::util::generate_random_string();
+    auto weights_bank_name = ov::npuw::weights::make_implicit_bank_name();
     LOG_VERB("Generated a unique weights bank name: " << weights_bank_name);
 
     // Associate each weights bank name with an ov::weight_sharing::Context and pass it
@@ -1843,6 +1843,12 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::import_m
         std::string bank_name;
         stream & bank_name;
 
+        if (is_weightless) {
+            // All submodels are imported with the same properties, so the prefill model gives the policy for them
+            const auto prefill = std::dynamic_pointer_cast<ov::npuw::CompiledModel>(compiled->m_prefill_compiled);
+            NPUW_ASSERT(prefill && "Prefill model should be an NPUW CompiledModel!");
+            bank_name = prefill->import_bank_name(bank_name);
+        }
         shared_weight_ctx_per_bank[bank_name] = std::make_shared<ov::weight_sharing::Context>();
         if (is_weightless) {
             auto bank = ov::npuw::weights::bank(bank_name,

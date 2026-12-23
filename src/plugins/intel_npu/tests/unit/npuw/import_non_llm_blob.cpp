@@ -4,7 +4,10 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdlib>
 #include <iostream>
+#include <optional>
+#include <string>
 
 #include "compiled_model.hpp"
 #include "intel_npu/config/config.hpp"
@@ -18,6 +21,47 @@
 #include "serialization.hpp"
 
 using ov::test::npuw::ModelBuilder;
+
+namespace {
+
+class ScopedNoncoherentEnv {
+public:
+    ScopedNoncoherentEnv() {
+        if (const char* inherited = std::getenv(kEnv)) {
+            m_inherited = inherited;
+        }
+    }
+
+    ~ScopedNoncoherentEnv() {
+        if (m_inherited.has_value()) {
+            set(m_inherited->c_str());
+        } else {
+            unset();
+        }
+    }
+
+    void set(const char* value) {
+#ifdef _WIN32
+        ASSERT_EQ(0, _putenv_s(kEnv, value)) << "failed to set " << kEnv;
+#else
+        ASSERT_EQ(0, setenv(kEnv, value, 1)) << "failed to set " << kEnv;
+#endif
+    }
+
+    void unset() {
+#ifdef _WIN32
+        ASSERT_EQ(0, _putenv_s(kEnv, "")) << "failed to unset " << kEnv;
+#else
+        ASSERT_EQ(0, unsetenv(kEnv)) << "failed to unset " << kEnv;
+#endif
+    }
+
+private:
+    static constexpr const char* kEnv = "OPENVINO_NPUW_WC_WEIGHTS";
+    std::optional<std::string> m_inherited;
+};
+
+}  // namespace
 
 class ImportNonLLMBlobTestNPUW : public ::testing::TestWithParam<ov::AnyMap> {
 public:
@@ -116,15 +160,16 @@ TEST_P(ImportNonLLMBlobTestNPUW, CacheModeOptimizeSpeed) {
 }
 
 // NPUW_WEIGHTS_BANK_NONCOHERENT is UNCACHED, so a blob compiled with one value can be reused for a request with the
-// other: the value given to import_model() must be the one the imported model uses (either direction). Without one,
-// the value restored from the blob stays.
+// other: import property overrides environment, which overrides the default YES, independent of the compile value.
 TEST_P(ImportNonLLMBlobTestNPUW, WeightsBankNoncoherentFollowsImportProperty) {
+    ScopedNoncoherentEnv env;
     ov::AnyMap wai_props = GetParam();
     m_props.insert(wai_props.begin(), wai_props.end());
     m_props["CACHE_MODE"] = "OPTIMIZE_SPEED";
 
     for (const bool compile_value : {true, false}) {
         SCOPED_TRACE(compile_value ? "compiled with YES" : "compiled with NO");
+        ASSERT_NO_FATAL_FAILURE(env.unset());
         auto compile_props = m_props;
         compile_props["NPUW_WEIGHTS_BANK_NONCOHERENT"] = compile_value ? "YES" : "NO";
         auto compiled = m_core.compile_model(m_ov_model, "NPU", compile_props);
@@ -142,8 +187,25 @@ TEST_P(ImportNonLLMBlobTestNPUW, WeightsBankNoncoherentFollowsImportProperty) {
 
         blob.clear();
         blob.seekg(0);
-        auto imported_default = m_core.import_model(blob, "NPU", m_props);
-        EXPECT_EQ(compile_value, imported_default.get_property("NPUW_WEIGHTS_BANK_NONCOHERENT").as<bool>());
+        {
+            auto imported_default = m_core.import_model(blob, "NPU", m_props);
+            EXPECT_TRUE(imported_default.get_property("NPUW_WEIGHTS_BANK_NONCOHERENT").as<bool>());
+        }
+
+        ASSERT_NO_FATAL_FAILURE(env.set("0"));
+        blob.clear();
+        blob.seekg(0);
+        {
+            auto imported_env = m_core.import_model(blob, "NPU", m_props);
+            EXPECT_FALSE(imported_env.get_property("NPUW_WEIGHTS_BANK_NONCOHERENT").as<bool>());
+        }
+
+        blob.clear();
+        blob.seekg(0);
+        auto import_props = m_props;
+        import_props["NPUW_WEIGHTS_BANK_NONCOHERENT"] = "YES";
+        auto imported_property = m_core.import_model(blob, "NPU", import_props);
+        EXPECT_TRUE(imported_property.get_property("NPUW_WEIGHTS_BANK_NONCOHERENT").as<bool>());
     }
 }
 

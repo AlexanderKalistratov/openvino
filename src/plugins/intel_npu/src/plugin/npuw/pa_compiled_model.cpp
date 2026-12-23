@@ -247,7 +247,7 @@ SemiStaticModels compile_pa_semi_static_variants(const std::shared_ptr<ov::Model
     // One bank for all the variants, unless the caller names one.
     const auto bank_it = properties.find(std::string(::intel_npu::NPUW_WEIGHTS_BANK::key()));
     const auto caller_bank = bank_it == properties.end() ? std::string{} : bank_it->second.as<std::string>();
-    const auto bank = caller_bank.empty() ? ov::npuw::util::generate_random_string() : caller_bank;
+    const auto bank = caller_bank.empty() ? ov::npuw::weights::make_implicit_bank_name() : caller_bank;
     auto config =
         ov::npuw::PACompiledModel::make_variant_config(properties,
                                                        pa_device,

@@ -19,6 +19,7 @@
 #include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/runtime/aligned_buffer.hpp"
+#include "openvino/runtime/intel_npu/remote_properties.hpp"
 #include "serialization.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
 #include "weight_sharing_context_adapter.hpp"
@@ -318,15 +319,96 @@ INSTANTIATE_TEST_SUITE_P(Devices,
                              return info.param;
                          });
 
-// A bank keeps the first allocation of every weight, so models that disagree on NPUW_WEIGHTS_BANK_NONCOHERENT
-// get a warning (either compile order) and the first policy is kept; models that agree share silently.
-TEST(WeightsBankNoncoherentPolicyTest, ConflictingPolicyWarnsAndKeepsFirst) {
-    for (const bool first : {true, false}) {
-        SCOPED_TRACE(first ? "YES then NO" : "NO then YES");
-        ov::npuw::weights::Bank bank(nullptr, "", "shared");
-        EXPECT_NO_THROW(bank.claim_noncoherent_policy(first));
-        EXPECT_NO_THROW(bank.claim_noncoherent_policy(first));   // same value: sharing is fine
-        EXPECT_NO_THROW(bank.claim_noncoherent_policy(!first));  // only a warning
-        EXPECT_NO_THROW(bank.claim_noncoherent_policy(first));   // the original policy is kept
+TEST(WeightsBankImplicitImportTest, OppositePolicyGetsOwnBankWhileExporterAlive) {
+    using ov::npuw::weights::bank;
+    using ov::npuw::weights::import_bank_name;
+    using ov::npuw::weights::LazyTensor;
+    using ov::npuw::weights::make_implicit_bank_name;
+
+    for (const bool exported_noncoherent : {true, false}) {
+        SCOPED_TRACE(exported_noncoherent ? "YES then NO" : "NO then YES");
+        auto core = std::make_shared<testing::NiceMock<ov::MockICore>>();
+        auto default_context = std::make_shared<FakeNpuRemoteContext>();
+        EXPECT_CALL(*core, get_default_context("NPU"))
+            .Times(1)
+            .WillOnce(testing::Return(ov::SoPtr<ov::IRemoteContext>{default_context, nullptr}));
+        std::vector<bool> wc_context_calls;
+        EXPECT_CALL(*core, create_context("NPU", testing::_))
+            .Times(1)
+            .WillOnce(testing::Invoke([&](const std::string&, const ov::AnyMap& params) {
+                wc_context_calls.push_back(params.count(ov::intel_npu::tensor_type.name()) != 0);
+                if (const auto it = params.find(ov::intel_npu::tensor_type.name()); it != params.end()) {
+                    EXPECT_EQ(it->second.as<ov::intel_npu::TensorType>(), ov::intel_npu::TensorType::INPUT);
+                }
+                return ov::SoPtr<ov::IRemoteContext>{std::make_shared<FakeNpuRemoteContext>(), nullptr};
+            }));
+
+        const ov::AnyMap wc_params{ov::intel_npu::tensor_type(ov::intel_npu::TensorType::INPUT)};
+        auto constant =
+            std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{2}, std::vector<float>{1.0f, 2.0f});
+        const auto name = make_implicit_bank_name();
+        auto exporter = bank(name, core, "");
+        const auto exporter_uid =
+            exporter->registerLT(LazyTensor(constant), "NPU", exported_noncoherent ? wc_params : ov::AnyMap{});
+        ASSERT_NO_THROW(exporter->evaluate_and_allocate());
+        EXPECT_EQ(wc_context_calls, exported_noncoherent ? std::vector<bool>{true} : std::vector<bool>{});
+        wc_context_calls.clear();
+
+        auto importer = bank(import_bank_name(name, exported_noncoherent, !exported_noncoherent), core, "");
+        ASSERT_NE(importer, exporter);
+        const auto importer_uid =
+            importer->registerLT(LazyTensor(constant), "NPU", exported_noncoherent ? ov::AnyMap{} : wc_params);
+        ASSERT_NO_THROW(importer->evaluate_and_allocate());
+        EXPECT_EQ(wc_context_calls, exported_noncoherent ? std::vector<bool>{} : std::vector<bool>{true});
+        EXPECT_NE(tensor_data_ptr(importer->get(importer_uid, "NPU")),
+                  tensor_data_ptr(exporter->get(exporter_uid, "NPU")));
+        EXPECT_EQ(read_f32(importer->get(importer_uid, "NPU")), read_f32(exporter->get(exporter_uid, "NPU")));
+
+        const auto shared_name = import_bank_name(name, exported_noncoherent, exported_noncoherent);
+        EXPECT_EQ(shared_name, name);
+        EXPECT_EQ(bank(shared_name, core, ""), exporter);
     }
+}
+
+TEST(WeightsBankImplicitImportTest, ExplicitSharingAndRepeatedImportKeepsSingleSuffix) {
+    using ov::npuw::weights::bank;
+    using ov::npuw::weights::import_bank_name;
+
+    auto core = std::make_shared<testing::NiceMock<ov::MockICore>>();
+    const std::string explicit_name = "explicit-import-policy-test";
+    auto exporter = bank(explicit_name, core, "");
+    for (const bool exported_noncoherent : {true, false}) {
+        SCOPED_TRACE(exported_noncoherent ? "YES then NO" : "NO then YES");
+        const auto shared_name = import_bank_name(explicit_name, exported_noncoherent, !exported_noncoherent);
+        EXPECT_EQ(shared_name, explicit_name);
+        EXPECT_EQ(bank(shared_name, core, ""), exporter);
+
+        const auto name = ov::npuw::weights::make_implicit_bank_name();
+        const auto isolated = import_bank_name(name, exported_noncoherent, !exported_noncoherent);
+        const auto reimported = import_bank_name(isolated, !exported_noncoherent, exported_noncoherent);
+        EXPECT_NE(reimported, isolated);
+        const auto suffix_pos = reimported.find("#NONCOHERENT=");
+        ASSERT_NE(suffix_pos, std::string::npos);
+        EXPECT_EQ(suffix_pos, reimported.rfind("#NONCOHERENT="));
+        EXPECT_EQ(reimported.substr(0, suffix_pos), name);
+    }
+}
+
+TEST(WeightsBankNoncoherentPolicyTest, CpuAllocatedSharedBankIgnoresOppositePolicies) {
+    using ov::npuw::weights::LazyTensor;
+    auto core = std::make_shared<testing::NiceMock<ov::MockICore>>();
+    EXPECT_CALL(*core, create_context(testing::_, testing::_)).Times(0);
+    EXPECT_CALL(*core, get_default_context(testing::_)).Times(0);
+    auto first = ov::npuw::weights::bank("cpu-shared-opposite-noncoherent-test", core, "CPU");
+    auto second = ov::npuw::weights::bank("cpu-shared-opposite-noncoherent-test", core, "CPU");
+    ASSERT_EQ(first, second);
+    const std::vector<float> expected{3.0f, 4.0f};
+    auto constant = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{2}, expected);
+    const auto first_uid =
+        first->registerLT(LazyTensor(constant), "NPU", {ov::intel_npu::tensor_type(ov::intel_npu::TensorType::INPUT)});
+    const auto second_uid = second->registerLT(LazyTensor(constant), "NPU", {});
+    EXPECT_EQ(first_uid, second_uid);
+    ASSERT_NO_THROW(first->evaluate_and_allocate());
+    EXPECT_EQ(read_f32(first->get(first_uid, "NPU")), expected);
+    EXPECT_EQ(read_f32(second->get(second_uid, "NPU")), expected);
 }

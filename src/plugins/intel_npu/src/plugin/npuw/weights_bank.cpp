@@ -86,7 +86,7 @@ Bank::Bank(const std::shared_ptr<const ov::ICore>& core,
       m_alloc_device(alloc_device),
       m_bank_name(bank_name) {
     if (m_bank_name.empty()) {
-        auto unique_name = ov::npuw::util::generate_random_string();
+        auto unique_name = ov::npuw::weights::make_implicit_bank_name();
         LOG_WARN("Got an empty name for weights bank! Using a uniquely generated instead: " << unique_name);
         m_bank_name = unique_name;
     }
@@ -297,10 +297,6 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
                   return a.uid < b.uid;
               });
 
-    // WC weights are requested per tensor via the tensor_type param (see NPUW_WEIGHTS_BANK_NONCOHERENT)
-    const bool use_wc = std::any_of(uids_to_allocated.begin(), uids_to_allocated.end(), [](const auto& t) {
-        return t.params.count(ov::intel_npu::tensor_type.name()) > 0;
-    });
     // Allocate memory sequentially - in order of UID
     RemoteCtxCacheMap remote_ctxs;
     for (auto&& allocated : uids_to_allocated) {
@@ -319,9 +315,9 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         allocated = {allocated.meta, std::move(tensor), allocated.uid, allocated.params};
         appendStat(m_statistics[device], allocated);
     }
-
-    LOG_INFO("[NPUW_WEIGHTS_BANK_NONCOHERENT] bank '" << m_bank_name << "' on " << device << ": WC weights requested: "
-                                                      << (use_wc ? "yes" : "no") << m_statistics[device].to_string());
+    LOG_INFO("Weights bank '" << m_bank_name << "' on " << device << " totals after " << uids_to_allocated.size()
+                              << " new allocations:\n"
+                              << m_statistics[device].to_string());
 
     // Evaluate and copy into the device memory
     ov::parallel_for(uids_to_allocated.size(), [&](std::size_t idx) {
@@ -337,18 +333,6 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         // Note: this is the non-CPU path!
         const_cast<LazyTensor&>(stored_tensor.lt).detach();
     });
-}
-
-void Bank::claim_noncoherent_policy(bool noncoherent) {
-    std::unique_lock guard(m_mutex);
-    if (!m_noncoherent_policy.has_value()) {
-        m_noncoherent_policy = noncoherent;
-    } else if (*m_noncoherent_policy != noncoherent) {
-        LOG_WARN("Weights bank '" << m_bank_name << "' is already used by a model with NPUW_WEIGHTS_BANK_NONCOHERENT="
-                                  << (*m_noncoherent_policy ? "YES" : "NO") << ", but a model sharing it sets "
-                                  << (noncoherent ? "YES" : "NO") << ". The bank's existing allocation policy ("
-                                  << (*m_noncoherent_policy ? "YES" : "NO") << ") is kept.");
-    }
 }
 
 bool Bank::is_remote(int64_t uid) const {
@@ -576,4 +560,28 @@ std::shared_ptr<Bank> ov::npuw::weights::bank(const std::string& bank_name,
 
     auto& instance = BankManager::getInstance();
     return instance.getBank(bank_name, core, alloc_device, weight_shared_context);
+}
+
+namespace {
+constexpr const char* kImplicitBankPrefix = "npuw-implicit-";
+constexpr const char* kImportPolicySuffix = "#NONCOHERENT=";
+}  // namespace
+
+std::string ov::npuw::weights::make_implicit_bank_name() {
+    return kImplicitBankPrefix + ov::npuw::util::generate_random_string();
+}
+
+bool ov::npuw::weights::is_implicit_bank_name(const std::string& bank_name) {
+    return ov::npuw::util::starts_with(bank_name, kImplicitBankPrefix);
+}
+
+std::string ov::npuw::weights::import_bank_name(const std::string& exported_name,
+                                                bool exported_noncoherent,
+                                                bool noncoherent) {
+    if (!is_implicit_bank_name(exported_name) || exported_noncoherent == noncoherent) {
+        return exported_name;
+    }
+    // Strip the suffix of an earlier import, so that the name does not grow on each export and import
+    const auto base = exported_name.substr(0, exported_name.find(kImportPolicySuffix));
+    return base + kImportPolicySuffix + (noncoherent ? "YES" : "NO");
 }
