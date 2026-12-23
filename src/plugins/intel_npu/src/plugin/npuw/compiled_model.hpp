@@ -198,6 +198,8 @@ private:
                                  // rather than this object's local snapshot.
                                  const ov::npuw::s11n::BF16Cache* bf16_consts = nullptr) const;
     void ensure_phase0_compatibility() const;
+    // The weights bank name for a weightless import of a blob with the bank name `exported_name`
+    std::string import_bank_name(const std::string& exported_name) const;
 
     // This is used for removing too long output tensor names to fix some compilation issues
     // NB: These two methods has nothing to do with this particular class and should be
@@ -227,6 +229,8 @@ private:
 
     std::shared_ptr<::intel_npu::OptionsDesc> m_options_desc;
     ::intel_npu::Config m_cfg;
+    // NPUW_WEIGHTS_BANK_NONCOHERENT of the model that exported the imported blob (import only)
+    bool m_exported_noncoherent = true;
     GetPropertiesMap m_prop_to_opt;
     std::vector<ov::PropertyName> m_all_supported_props;
     ov::AnyMap m_non_npuw_props;

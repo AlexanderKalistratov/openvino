@@ -110,6 +110,18 @@ std::shared_ptr<Bank> bank(const std::string& bank_name,
                            const std::string& alloc_device,
                            std::shared_ptr<ov::weight_sharing::Context> weight_shared_context = nullptr);
 
+// A unique bank name for a model that has no NPUW_WEIGHTS_BANK. The name has a prefix that marks it as implicit.
+std::string make_implicit_bank_name();
+bool is_implicit_bank_name(const std::string& bank_name);
+
+// The bank name to use for a weightless import of a blob that has the bank name `exported_name` and was exported with
+// NPUW_WEIGHTS_BANK_NONCOHERENT=`exported_noncoherent`. A bank keeps the first allocation of each weight, so an import
+// that shares a live implicit bank with a different policy would use the memory type of the other model. Such an
+// import gets a separate bank for its policy. An explicit bank name is kept: the user asked for this sharing.
+// Only names with the prefix of make_implicit_bank_name() are implicit: the prefix is reserved for NPUW, and names
+// without it (also generated names in older blobs) are kept like explicit names.
+std::string import_bank_name(const std::string& exported_name, bool exported_noncoherent, bool noncoherent);
+
 }  // namespace weights
 }  // namespace npuw
 }  // namespace ov

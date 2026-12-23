@@ -86,7 +86,7 @@ Bank::Bank(const std::shared_ptr<const ov::ICore>& core,
       m_alloc_device(alloc_device),
       m_bank_name(bank_name) {
     if (m_bank_name.empty()) {
-        auto unique_name = ov::npuw::util::generate_random_string();
+        auto unique_name = ov::npuw::weights::make_implicit_bank_name();
         LOG_WARN("Got an empty name for weights bank! Using a uniquely generated instead: " << unique_name);
         m_bank_name = unique_name;
     }
@@ -106,21 +106,22 @@ static void merge_tensor_params(std::optional<ov::AnyMap>& stored_params,
         return;
     }
 
-    // If the stored_params has already the property "ov::intel_npu::tensor_type" and
-    // next params does not have it, we remove it from the stored_params to indicate it's must be cacheable
-    // and we must not optimize it, as a tensor shared by several closures stays cacheable if any of them is read by the
-    // host.
+    // A tensor shared by several consumers stays cacheable if any of them needs it (e.g. it is read by the host or
+    // its model uses NPUW_WEIGHTS_BANK_NONCOHERENT=NO): "ov::intel_npu::tensor_type" is kept only if all consumers
+    // set it, and is never taken from a later consumer. Warn in both directions, as an allocation that is already
+    // made does not change.
     const auto tensor_type = ov::intel_npu::tensor_type.name();
-    if (new_params.count(tensor_type) == 0) {
+    const bool stored_wc = stored_params->count(tensor_type) != 0;
+    const bool new_wc = new_params.count(tensor_type) != 0;
+    if (stored_wc && !new_wc) {
         LOG_WARN("Removing intel_npu::tensor_type from stored_params for device: "
                  << alloc_device << " will not affect the existing allocations that have already been made");
         stored_params->erase(tensor_type);
-    } else {
-        // If the stored_params hasn't had the parameter from the very beginning,
-        // we must not set the tensor type in stored_params from new_params,
-        // as absence of the param means that some consumers expect the tensor to be cacheable.
-        new_params.erase(tensor_type);
+    } else if (!stored_wc && new_wc) {
+        LOG_WARN("Ignoring intel_npu::tensor_type for device: "
+                 << alloc_device << ": the weight is shared with a consumer that needs cacheable memory");
     }
+    new_params.erase(tensor_type);
 
     for (const auto& param : new_params) {
         stored_params->insert_or_assign(param.first, std::move(param.second));
@@ -200,24 +201,6 @@ static void appendStat(Bank::Statistics& stat, const TensorToAllocate& st) {
     }
     stat.values["total_weights"]++;
     stat.values["total_bytes"] += st.allocated_tensor.get_byte_size();
-}
-
-static bool wc_weights_requested() {
-    static const bool enabled = [] {
-        // OPENVINO_NPUW_WC_WEIGHTS=1 allocates NPU-only weights write-combined, i.e. not snooped by the NPU.
-        // Default value or absent is write-combined enabled (1).
-        const char* v = std::getenv("OPENVINO_NPUW_WC_WEIGHTS");
-        if (v == nullptr) {
-            // turn on by default
-            return true;
-        }
-        std::string wc_value(v);
-        std::transform(wc_value.begin(), wc_value.end(), wc_value.begin(), [](unsigned char c) {
-            return std::tolower(c);
-        });
-        return wc_value.empty() || wc_value == "1" || wc_value == "true" || wc_value == "yes";
-    }();
-    return enabled;
 }
 
 void Bank::evaluate_and_allocate() {
@@ -316,12 +299,8 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
               });
 
     // Allocate memory sequentially - in order of UID
-    const bool use_wc = wc_weights_requested();
     RemoteCtxCacheMap remote_ctxs;
     for (auto&& allocated : uids_to_allocated) {
-        if (!use_wc) {
-            allocated.params.erase(ov::intel_npu::tensor_type.name());
-        }
         auto ctx = get_cached_remote_context(remote_ctxs, m_core, device, allocated.params);
         // The main difference here in comparison to the CPU path is that
         // we don't ask WeightSharingContextAccessor for creating the shared buffer beforehand,
@@ -337,8 +316,9 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         allocated = {allocated.meta, std::move(tensor), allocated.uid, allocated.params};
         appendStat(m_statistics[device], allocated);
     }
-    LOG_INFO("[NPUW_WC_WEIGHTS] bank '" << m_bank_name << "' on " << device << ": WC weights requested: "
-                                        << (use_wc ? "yes" : "no") << m_statistics[device].to_string());
+    LOG_INFO("Weights bank '" << m_bank_name << "' on " << device << " totals after " << uids_to_allocated.size()
+                              << " new allocations:\n"
+                              << m_statistics[device].to_string());
 
     // Evaluate and copy into the device memory
     ov::parallel_for(uids_to_allocated.size(), [&](std::size_t idx) {
@@ -581,4 +561,28 @@ std::shared_ptr<Bank> ov::npuw::weights::bank(const std::string& bank_name,
 
     auto& instance = BankManager::getInstance();
     return instance.getBank(bank_name, core, alloc_device, weight_shared_context);
+}
+
+namespace {
+constexpr const char* kImplicitBankPrefix = "npuw-implicit-";
+constexpr const char* kImportPolicySuffix = "#NONCOHERENT=";
+}  // namespace
+
+std::string ov::npuw::weights::make_implicit_bank_name() {
+    return kImplicitBankPrefix + ov::npuw::util::generate_random_string();
+}
+
+bool ov::npuw::weights::is_implicit_bank_name(const std::string& bank_name) {
+    return ov::npuw::util::starts_with(bank_name, kImplicitBankPrefix);
+}
+
+std::string ov::npuw::weights::import_bank_name(const std::string& exported_name,
+                                                bool exported_noncoherent,
+                                                bool noncoherent) {
+    if (!is_implicit_bank_name(exported_name) || exported_noncoherent == noncoherent) {
+        return exported_name;
+    }
+    // Strip the suffix of an earlier import, so that the name does not grow on each export and import
+    const auto base = exported_name.substr(0, exported_name.find(kImportPolicySuffix));
+    return base + kImportPolicySuffix + (noncoherent ? "YES" : "NO");
 }
