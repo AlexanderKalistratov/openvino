@@ -106,21 +106,22 @@ static void merge_tensor_params(std::optional<ov::AnyMap>& stored_params,
         return;
     }
 
-    // If the stored_params has already the property "ov::intel_npu::tensor_type" and
-    // next params does not have it, we remove it from the stored_params to indicate it's must be cacheable
-    // and we must not optimize it, as a tensor shared by several closures stays cacheable if any of them is read by the
-    // host.
+    // A tensor shared by several consumers stays cacheable if any of them needs it (e.g. it is read by the host or
+    // its model uses NPUW_WEIGHTS_BANK_NONCOHERENT=NO): "ov::intel_npu::tensor_type" is kept only if all consumers
+    // set it, and is never taken from a later consumer. Warn in both directions, as an allocation that is already
+    // made does not change.
     const auto tensor_type = ov::intel_npu::tensor_type.name();
-    if (new_params.count(tensor_type) == 0) {
+    const bool stored_wc = stored_params->count(tensor_type) != 0;
+    const bool new_wc = new_params.count(tensor_type) != 0;
+    if (stored_wc && !new_wc) {
         LOG_WARN("Removing intel_npu::tensor_type from stored_params for device: "
                  << alloc_device << " will not affect the existing allocations that have already been made");
         stored_params->erase(tensor_type);
-    } else {
-        // If the stored_params hasn't had the parameter from the very beginning,
-        // we must not set the tensor type in stored_params from new_params,
-        // as absence of the param means that some consumers expect the tensor to be cacheable.
-        new_params.erase(tensor_type);
+    } else if (!stored_wc && new_wc) {
+        LOG_WARN("Ignoring intel_npu::tensor_type for device: "
+                 << alloc_device << ": the weight is shared with a consumer that needs cacheable memory");
     }
+    new_params.erase(tensor_type);
 
     for (const auto& param : new_params) {
         stored_params->insert_or_assign(param.first, std::move(param.second));

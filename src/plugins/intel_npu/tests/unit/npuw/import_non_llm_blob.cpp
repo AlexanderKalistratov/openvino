@@ -289,6 +289,48 @@ TEST_P(ImportNonLLMBlobTestNPUW, CacheModeOptimizeSizeWithModelPtr) {
     });
 }
 
+// A weightless import with a live exporter: an implicit bank and the opposite NPUW_WEIGHTS_BANK_NONCOHERENT value
+// select a separate bank, the other cases share the exporter's bank. The bank selection is checked in
+// weights_bank_test.cpp; here the imported models must give the exporter's results in all cases.
+TEST_P(ImportNonLLMBlobTestNPUW, WeightlessImportWithLiveExporterAnyPolicy) {
+    ScopedNoncoherentEnv env;
+    ASSERT_NO_FATAL_FAILURE(env.unset());
+    ov::AnyMap wai_props = GetParam();
+    m_props.insert(wai_props.begin(), wai_props.end());
+    if (!m_props.count("NPUW_FOLD") && !m_props.count("NPUW_CWAI")) {
+        // Without FOLD or CWAI the blob is not weightless
+        m_props["NPUW_FOLD"] = "YES";
+    }
+    m_props["CACHE_MODE"] = "OPTIMIZE_SIZE";
+    m_props["NPUW_WEIGHTS_BANK_NONCOHERENT"] = "YES";
+
+    for (const bool implicit : {true, false}) {
+        SCOPED_TRACE(implicit ? "implicit bank" : "explicit bank");
+        auto compile_props = m_props;
+        compile_props["NPUW_WEIGHTS_BANK"] =
+            implicit ? ov::npuw::weights::make_implicit_bank_name() : "weightless-import-explicit-bank-test";
+        auto compiled = m_core.compile_model(m_ov_model, "NPU", compile_props);
+        auto compiled_outputs = infer_outputs(compiled);
+
+        std::stringstream blob;
+        compiled.export_model(blob);
+        ASSERT_TRUE(ov::npuw::orc::is_orc(blob).has_value());
+
+        for (const bool import_noncoherent : {false, true}) {
+            SCOPED_TRACE(import_noncoherent ? "import YES" : "import NO");
+            blob.clear();
+            blob.seekg(0);
+            auto import_props = m_props;
+            import_props[ov::hint::model.name()] = std::static_pointer_cast<const ov::Model>(m_ov_model);
+            import_props["NPUW_WEIGHTS_BANK_NONCOHERENT"] = import_noncoherent ? "YES" : "NO";
+            auto imported = m_core.import_model(blob, "NPU", import_props);
+            EXPECT_EQ(import_noncoherent, imported.get_property("NPUW_WEIGHTS_BANK_NONCOHERENT").as<bool>());
+            auto imported_outputs = infer_outputs(imported);
+            ASSERT_NO_FATAL_FAILURE(expect_outputs_equal(compiled_outputs, imported_outputs));
+        }
+    }
+}
+
 TEST_P(ImportNonLLMBlobTestNPUW, CacheModeOptimizeSizeWithModelPtrEncryptedDifferentDecryptSize) {
     ov::AnyMap wai_props = GetParam();
     m_props.insert(wai_props.begin(), wai_props.end());
