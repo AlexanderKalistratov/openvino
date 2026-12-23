@@ -118,6 +118,8 @@ bool is_implicit_bank_name(const std::string& bank_name);
 // NPUW_WEIGHTS_BANK_NONCOHERENT=`exported_noncoherent`. A bank keeps the first allocation of each weight, so an import
 // that shares a live implicit bank with a different policy would use the memory type of the other model. Such an
 // import gets a separate bank for its policy. An explicit bank name is kept: the user asked for this sharing.
+// Only names with the prefix of make_implicit_bank_name() are implicit: the prefix is reserved for NPUW, and names
+// without it (also generated names in older blobs) are kept like explicit names.
 std::string import_bank_name(const std::string& exported_name, bool exported_noncoherent, bool noncoherent);
 
 }  // namespace weights
